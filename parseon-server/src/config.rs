@@ -23,62 +23,103 @@ pub(crate) struct Config {
 
 #[derive(Debug, Clone, Args)]
 pub(crate) struct StorageConfig {
-    /// Selected storage adapter connection string
-    #[arg(long, env = "STORAGE_URL")]
+    #[arg(help = "Selected storage adapter connection string", long, env = "STORAGE_URL")]
     pub storage_url: Url,
-    /// MongoDB database name
     #[cfg(feature = "mongodb-storage")]
-    #[arg(long, env = "STORAGE_DATABASE", default_value = "parseon")]
+    #[arg(
+        help = "MongoDB database name",
+        long,
+        env = "STORAGE_DATABASE",
+        default_value = "parseon"
+    )]
     pub storage_database: String,
 }
 
 #[derive(Debug, Clone, Args)]
 pub(crate) struct ServerConfig {
-    /// HTTP listen address for the API
-    #[arg(long, env = "HTTP_LISTEN", default_value = "0.0.0.0:8080")]
+    #[arg(
+        help = "HTTP listen address for the API",
+        long,
+        env = "HTTP_LISTEN",
+        default_value = "0.0.0.0:8080"
+    )]
     pub http_listen: SocketAddr,
-    /// Log filter directive (e.g. `info,parseon=debug`)
-    #[arg(long, env = "RUST_LOG", default_value = "info")]
+    #[arg(
+        help = "Log filter directive (e.g. `info,parseon=debug`)",
+        long,
+        env = "RUST_LOG",
+        default_value = "info"
+    )]
     pub rust_log: String,
 }
 
 #[derive(Debug, Clone, Args)]
 pub(crate) struct IndexingConfig {
-    /// Global poll interval used by the chain worker
-    #[arg(long, env = "POLL_INTERVAL_MS", default_value = "2000", value_parser = parse_poll_interval)]
+    #[arg(help = "Global poll interval used by the chain worker", long, env = "POLL_INTERVAL_MS", default_value = "2000", value_parser = parse_poll_interval)]
     pub poll_interval: Duration,
-    /// Default batch size applied to each chain
-    #[arg(long, env = "DEFAULT_BATCH_SIZE", default_value = "10")]
+    #[arg(
+        help = "Default batch size applied to each chain",
+        long,
+        env = "DEFAULT_BATCH_SIZE",
+        default_value = "10"
+    )]
     pub default_batch_size: NonZeroU64,
-    /// Block cache capacity per chain worker; zero disables caching
-    #[arg(long, env = "BLOCK_CACHE_SIZE", default_value = "512")]
+    #[arg(
+        help = "Block cache capacity per chain worker; zero disables caching",
+        long,
+        env = "BLOCK_CACHE_SIZE",
+        default_value = "512"
+    )]
     pub block_cache_size: usize,
-    /// Blocks prepared concurrently by each chain worker
-    #[arg(long, env = "BLOCK_CONCURRENCY", default_value = "4")]
+    #[arg(
+        help = "Blocks prepared concurrently by each chain worker",
+        long,
+        env = "BLOCK_CONCURRENCY",
+        default_value = "4"
+    )]
     pub block_concurrency: NonZeroUsize,
-    /// Maximum concurrent atomic storage commits across all chains
-    #[arg(long, env = "STORAGE_WRITE_CONCURRENCY", default_value = "4")]
+    #[arg(
+        help = "Maximum concurrent atomic storage commits across all chains",
+        long,
+        env = "STORAGE_WRITE_CONCURRENCY",
+        default_value = "4"
+    )]
     pub storage_write_concurrency: NonZeroUsize,
 }
 
 #[cfg(feature = "webhook-sink")]
 #[derive(Debug, Clone, Args)]
 pub(crate) struct WebhookConfig {
-    /// Destination for best-effort post-commit result batches
-    #[arg(long = "webhook-url", env = "WEBHOOK_URL")]
+    #[arg(
+        help = "Destination for best-effort post-commit result batches",
+        long = "webhook-url",
+        env = "WEBHOOK_URL"
+    )]
     pub url: Url,
-    /// Maximum in-flight webhook attempts before new batches are dropped
-    #[arg(long = "webhook-concurrency", env = "WEBHOOK_CONCURRENCY", default_value = "16")]
+    #[arg(
+        help = "Maximum in-flight webhook attempts before new batches are dropped",
+        long = "webhook-concurrency",
+        env = "WEBHOOK_CONCURRENCY",
+        default_value = "16"
+    )]
     pub concurrency: NonZeroUsize,
 }
 
 #[derive(Debug, Clone, Args)]
 pub(crate) struct RpcConfig {
-    /// Maximum concurrent RPC requests per registered chain
-    #[arg(long, env = "RPC_REQUEST_CONCURRENCY", default_value = "16")]
+    #[arg(
+        help = "Maximum concurrent RPC requests per registered chain",
+        long,
+        env = "RPC_REQUEST_CONCURRENCY",
+        default_value = "16"
+    )]
     pub request_concurrency: NonZeroUsize,
-    /// Maximum JSON-RPC calls grouped into one receipt batch
-    #[arg(long, env = "RPC_BATCH_SIZE", default_value = "20")]
+    #[arg(
+        help = "Maximum JSON-RPC calls grouped into one receipt batch",
+        long,
+        env = "RPC_BATCH_SIZE",
+        default_value = "20"
+    )]
     pub batch_size: NonZeroUsize,
 }
 

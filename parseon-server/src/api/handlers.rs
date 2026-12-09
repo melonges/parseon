@@ -75,7 +75,7 @@ pub(crate) async fn create_chain(
     State(state): State<AppState>,
     body: Result<Json<CreateChain>, JsonRejection>,
 ) -> AppResult<Json<ChainRow>> {
-    let Json(body) = body.map_err(|e| AppError::BadRequest(e.body_text()))?;
+    let Json(body) = body?;
     let row = state
         .chains
         .create(CreateChainCommand { rpc_url: body.rpc_url, enabled: body.enabled })
@@ -131,7 +131,7 @@ pub(crate) async fn update_chain(
     Path(chain_id): Path<u64>,
     body: Result<Json<UpdateChain>, JsonRejection>,
 ) -> AppResult<Json<ChainRow>> {
-    let Json(body) = body.map_err(|e| AppError::BadRequest(e.body_text()))?;
+    let Json(body) = body?;
     let row = state
         .chains
         .update(chain_id, UpdateChainCommand { rpc_url: body.rpc_url, enabled: body.enabled })
@@ -172,7 +172,7 @@ pub(crate) async fn create_monitor(
     State(state): State<AppState>,
     body: Result<Json<CreateMonitor>, JsonRejection>,
 ) -> AppResult<Json<MonitorRow>> {
-    let Json(body) = body.map_err(|e| AppError::BadRequest(e.body_text()))?;
+    let Json(body) = body?;
     let row = state
         .monitors
         .create(CreateMonitorCommand {
@@ -201,7 +201,7 @@ pub(crate) async fn create_monitor(
 pub(crate) async fn preview_filter(
     body: Result<Json<FilterPreviewRequest>, JsonRejection>,
 ) -> AppResult<Json<FilterPreviewResponse>> {
-    let Json(body) = body.map_err(|error| AppError::BadRequest(error.body_text()))?;
+    let Json(body) = body?;
     Ok(Json(
         parseon_core::services::preview_filter(PreviewFilterCommand {
             signature: body.signature,
@@ -271,7 +271,7 @@ pub(crate) async fn update_monitor(
     Path(id): Path<u64>,
     body: Result<Json<UpdateMonitor>, JsonRejection>,
 ) -> AppResult<Json<MonitorRow>> {
-    let Json(body) = body.map_err(|e| AppError::BadRequest(e.body_text()))?;
+    let Json(body) = body?;
     let row = state.monitors.set_enabled(monitor_id(id)?, body.enabled).await?;
     Ok(Json(row.into()))
 }

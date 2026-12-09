@@ -14,7 +14,6 @@ use parseon_core::ports::Telemetry;
 use parseon_core::services::{ChainService, MonitorService};
 use parseon_core::status::RuntimeStatus;
 
-/// Shared state passed to all handlers.
 #[derive(Clone)]
 pub(crate) struct AppState {
     pub chains: ChainService,

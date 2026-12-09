@@ -13,6 +13,7 @@ use std::sync::Arc;
 #[cfg(not(feature = "webhook-sink"))]
 use parseon_core::ports::NoopSink;
 use parseon_core::ports::{Sink, Storage};
+use tokio::task::{JoinError, JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 #[tokio::main]
@@ -47,13 +48,12 @@ async fn main() -> anyhow::Result<()> {
 
     #[cfg(feature = "webhook-sink")]
     let sink: Arc<dyn Sink> = Arc::new(parseon_webhook_sink::WebhookSink::new(
-        config.webhook.url.clone(),
+        config.webhook.url,
         config.webhook.concurrency,
     )?);
     #[cfg(not(feature = "webhook-sink"))]
     let sink: Arc<dyn Sink> = Arc::new(NoopSink);
 
-    // Cancellation token shared by the supervisor and API.
     let cancel = CancellationToken::new();
     let supervisor_config = parseon_core::supervisor::SupervisorConfig {
         batch_size: config.indexing.default_batch_size,
@@ -71,8 +71,6 @@ async fn main() -> anyhow::Result<()> {
     ));
     let runtime_status = parseon_core::status::RuntimeStatus::default();
 
-    // Runs one isolated worker per chain enabled in the startup registry
-    // snapshot; its control handle applies later registry changes live.
     let mut supervisor = parseon_core::supervisor::Supervisor::new(
         supervisor_config,
         registered_chains,
@@ -87,20 +85,18 @@ async fn main() -> anyhow::Result<()> {
             telemetry: telemetry.clone(),
         },
     );
-    // Finish applying the captured registry before the HTTP API can accept a
-    // chain mutation, so no stale startup registration can overwrite it.
+
     supervisor.reconcile(&cancel).await;
     let chains = parseon_core::services::ChainService::new(
         storage.clone(),
         source_factory.clone(),
         supervisor.handle(),
     );
-    let monitors =
-        parseon_core::services::MonitorService::new(storage.clone(), source_factory.clone());
+    let monitors = parseon_core::services::MonitorService::new(storage, source_factory);
     let listener = tokio::net::TcpListener::bind(&config.server.http_listen).await?;
     tracing::info!(listen = %config.server.http_listen, "http API listening");
 
-    let mut supervisor_handle = tokio::spawn({
+    let supervisor_handle = tokio::spawn({
         let cancel = cancel.clone();
         async move {
             supervisor.run(cancel).await;
@@ -110,7 +106,7 @@ async fn main() -> anyhow::Result<()> {
     let state = api::AppState::new(chains, monitors, runtime_status, telemetry);
     let app = api::router(state);
     let server_cancel = cancel.clone();
-    let mut server_handle = tokio::spawn(async move {
+    let server_handle = tokio::spawn(async move {
         if let Err(e) =
             axum::serve(listener, app).with_graceful_shutdown(server_cancel.cancelled_owned()).await
         {
@@ -118,10 +114,21 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
+    await_shutdown(supervisor_handle, server_handle, &cancel).await;
+    sink.shutdown();
+    tracing::info!("bye");
+    Ok(())
+}
+
+async fn await_shutdown(
+    mut supervisor_handle: JoinHandle<()>,
+    mut server_handle: JoinHandle<()>,
+    cancel: &CancellationToken,
+) {
     enum ShutdownReason {
         Signal,
-        Supervisor(Result<(), tokio::task::JoinError>),
-        Server(Result<(), tokio::task::JoinError>),
+        Supervisor(Result<(), JoinError>),
+        Server(Result<(), JoinError>),
     }
     let reason = tokio::select! {
         _ = tokio::signal::ctrl_c() => ShutdownReason::Signal,
@@ -161,7 +168,4 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     }
-    sink.shutdown();
-    tracing::info!("bye");
-    Ok(())
 }

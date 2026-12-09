@@ -50,11 +50,9 @@ pub(crate) struct CreateMonitor {
     pub chain_id: u64,
     #[schema(value_type = String, pattern = "^0x[0-9a-fA-F]{40}$")]
     pub address: Address,
-    /// Human-readable function or event signature, e.g. `function transfer(address to,
-    /// uint256 value)` or `event Transfer(address indexed from, address indexed to, uint256 value)`.
+    #[schema(schema_with = signature_schema)]
     pub signature: String,
-    /// First block to index. Omit both block fields to start at the current finalized head and
-    /// continue indexing new finalized blocks as they arrive.
+    #[schema(schema_with = start_block_schema)]
     pub start_block: Option<u64>,
     #[serde(default)]
     pub end_block: Option<u64>,
@@ -66,8 +64,21 @@ pub(crate) struct CreateMonitor {
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct UpdateMonitor {
-    /// `false` pauses indexing; `true` resumes from the current cursor.
+    #[schema(schema_with = enabled_schema)]
     pub enabled: bool,
+}
+
+fn signature_schema() -> utoipa::openapi::ObjectBuilder {
+    utoipa::schema!(String).description(Some("Human-readable function or event signature, e.g. `function transfer(address to,\nuint256 value)` or `event Transfer(address indexed from, address indexed to, uint256 value)`."))
+}
+
+fn start_block_schema() -> utoipa::openapi::ObjectBuilder {
+    utoipa::schema!(Option<u64>).description(Some("First block to index. Omit both block fields to start at the current finalized head and\ncontinue indexing new finalized blocks as they arrive."))
+}
+
+fn enabled_schema() -> utoipa::openapi::ObjectBuilder {
+    utoipa::schema!(bool)
+        .description(Some("`false` pauses indexing; `true` resumes from the current cursor."))
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -245,12 +256,10 @@ pub(crate) struct ErrorResponse {
     pub error: String,
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Debug, Deserialize)]
 pub(crate) struct ResultsQuery {
-    /// Maximum number of results (default 50, clamped to 200).
     #[serde(default = "default_limit")]
     pub limit: u64,
-    /// Pagination offset (default 0).
     #[serde(default)]
     pub offset: u64,
 }

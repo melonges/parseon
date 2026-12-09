@@ -1,4 +1,5 @@
 use axum::Json;
+use axum::extract::rejection::JsonRejection;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
@@ -10,6 +11,12 @@ pub(crate) enum AppError {
     BadRequest(String),
     #[error(transparent)]
     Internal(anyhow::Error),
+}
+
+impl From<JsonRejection> for AppError {
+    fn from(error: JsonRejection) -> Self {
+        Self::BadRequest(error.body_text())
+    }
 }
 
 impl From<anyhow::Error> for AppError {
