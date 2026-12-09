@@ -38,9 +38,9 @@ pub(crate) async fn create(
 ) -> AppResult<ChainRecord> {
     let chain_id = pg_types::to_i64(chain.id, "chain id")?;
     Ok(sqlx::query_as::<_, ChainRecord>(
-        r#"INSERT INTO chains (chain_id, rpc_url, enabled)
+        "INSERT INTO chains (chain_id, rpc_url, enabled)
            VALUES ($1, $2, $3)
-           RETURNING *"#,
+           RETURNING *",
     )
     .bind(chain_id)
     .bind(rpc_url.as_str())
@@ -72,12 +72,12 @@ pub(crate) async fn update(
 ) -> AppResult<ChainRecord> {
     let chain_id = pg_types::to_i64(chain_id, "chain id")?;
     sqlx::query_as::<_, ChainRecord>(
-        r#"UPDATE chains
+        "UPDATE chains
            SET rpc_url = COALESCE($1, rpc_url),
                enabled = COALESCE($2, enabled),
                updated_at = NOW()
            WHERE chain_id = $3
-           RETURNING *"#,
+           RETURNING *",
     )
     .bind(rpc_url.map(Url::as_str))
     .bind(enabled)

@@ -8,7 +8,8 @@ use sqlx::{PgConnection, PgPool, QueryBuilder, Row, Transaction};
 
 use crate::{monitor_repo::StoredParam, pg_types};
 use parseon_core::abi::parse_abi_type;
-use parseon_core::commands::PageLimit;
+use parseon_core::commands::ResultQuery;
+use parseon_core::ports::ResultRecord;
 use parseon_core::{BlockNumber, DecodedValue, TxHash};
 type AppResult<T> = anyhow::Result<T>;
 const BIND_LIMIT: usize = u16::MAX as usize;
@@ -42,9 +43,11 @@ impl PgColumnType {
         Ok(match ty {
             DynSolType::Uint(_) | DynSolType::Int(_) => Self::Numeric,
             DynSolType::Bool => Self::Bool,
-            DynSolType::Address => Self::Bytea,
             DynSolType::String => Self::Text,
-            DynSolType::Bytes | DynSolType::FixedBytes(_) | DynSolType::Function => Self::Bytea,
+            DynSolType::Address
+            | DynSolType::Bytes
+            | DynSolType::FixedBytes(_)
+            | DynSolType::Function => Self::Bytea,
             _ => unreachable!(),
         })
     }
@@ -110,7 +113,7 @@ pub(crate) async fn create_result_table(
         _ => anyhow::bail!("invalid monitor kind"),
     };
     let mut qb = QueryBuilder::new("CREATE TABLE ");
-    qb.push(table.clone()).push(" (");
+    qb.push(&table).push(" (");
     let mut separated = qb.separated(", ");
     for (name, ty) in cols {
         separated.push(*name).push_unseparated(" ").push_unseparated(*ty);
@@ -199,7 +202,7 @@ pub(crate) async fn insert_calls(
     let table = Identifier::new(result_table_name(id)?)?;
     for chunk in inputs.chunks(BIND_LIMIT / width) {
         let mut qb = QueryBuilder::new("INSERT INTO ");
-        qb.push(table.clone()).push(" (tx_hash,block_number");
+        qb.push(&table).push(" (tx_hash,block_number");
         push_param_columns(&mut qb, &params)?;
         qb.push(") VALUES ");
         for (index, input) in chunk.iter().enumerate() {
@@ -234,7 +237,7 @@ pub(crate) async fn insert_events(
     let table = Identifier::new(result_table_name(id)?)?;
     for chunk in inputs.chunks(BIND_LIMIT / width) {
         let mut qb = QueryBuilder::new("INSERT INTO ");
-        qb.push(table.clone()).push(" (tx_hash,log_index,block_number");
+        qb.push(&table).push(" (tx_hash,log_index,block_number");
         push_param_columns(&mut qb, &params)?;
         qb.push(") VALUES ");
         for (index, input) in chunk.iter().enumerate() {
@@ -254,29 +257,6 @@ pub(crate) async fn insert_events(
         anyhow::ensure!(inserted == u64::try_from(chunk.len())?, "result row count mismatch");
     }
     Ok(())
-}
-
-pub(crate) struct SearchParams {
-    pub limit: PageLimit,
-    pub offset: u64,
-}
-#[derive(Debug)]
-pub(crate) struct CallResultRecord {
-    pub tx_hash: TxHash,
-    pub block_number: BlockNumber,
-    pub params: serde_json::Value,
-}
-#[derive(Debug)]
-pub(crate) struct EventResultRecord {
-    pub tx_hash: TxHash,
-    pub log_index: u64,
-    pub block_number: BlockNumber,
-    pub params: serde_json::Value,
-}
-#[derive(Debug)]
-pub(crate) enum ResultRecord {
-    Call(CallResultRecord),
-    Event(EventResultRecord),
 }
 
 fn read_params(row: &PgRow, params: &[PgParam]) -> AppResult<serde_json::Value> {
@@ -307,7 +287,7 @@ pub(crate) async fn query_results(
     id: i64,
     kind: &str,
     schema: &[StoredParam],
-    search: &SearchParams,
+    query: ResultQuery,
 ) -> AppResult<Vec<ResultRecord>> {
     let params = postgres_params(kind, schema)?;
     let mut qb = QueryBuilder::new("SELECT * FROM ");
@@ -318,38 +298,25 @@ pub(crate) async fn query_results(
         qb.push(" ORDER BY block_number DESC, log_index DESC");
     }
     qb.push(" LIMIT ")
-        .push_bind(i64::from(search.limit.get()))
+        .push_bind(i64::from(query.limit.get()))
         .push(" OFFSET ")
-        .push_bind(pg_types::to_i64(search.offset, "result offset")?);
+        .push_bind(pg_types::to_i64(query.offset, "result offset")?);
     let rows = qb.build().fetch_all(pool).await?;
     rows.into_iter()
         .map(|row| {
-            let decoded = read_params(&row, &params)?;
+            let params = read_params(&row, &params)?;
+            let tx_hash = pg_types::b256(row.try_get("tx_hash")?, "transaction hash")?;
+            let block_number = pg_types::from_i64(row.try_get("block_number")?, "block number")?;
             Ok(if kind == "call" {
-                ResultRecord::Call(CallResultRecord {
-                    tx_hash: pg_types::b256(
-                        &row.try_get::<Vec<u8>, _>("tx_hash")?,
-                        "transaction hash",
-                    )?,
-                    block_number: pg_types::from_i64(row.try_get("block_number")?, "block number")?,
-                    params: decoded,
-                })
+                ResultRecord::Call { tx_hash, block_number, params }
             } else {
-                ResultRecord::Event(EventResultRecord {
-                    tx_hash: pg_types::b256(
-                        &row.try_get::<Vec<u8>, _>("tx_hash")?,
-                        "transaction hash",
-                    )?,
-                    log_index: pg_types::from_i64(row.try_get("log_index")?, "log index")?,
-                    block_number: pg_types::from_i64(row.try_get("block_number")?, "block number")?,
-                    params: decoded,
-                })
+                let log_index = pg_types::from_i64(row.try_get("log_index")?, "log index")?;
+                ResultRecord::Event { tx_hash, log_index, block_number, params }
             })
         })
         .collect()
 }
 
-#[derive(Debug, Clone)]
 struct Identifier(String);
 impl Identifier {
     fn new(v: impl Into<String>) -> AppResult<Self> {

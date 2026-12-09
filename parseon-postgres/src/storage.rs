@@ -8,11 +8,11 @@ use parseon_core::monitor::Monitor;
 use parseon_core::ports::{
     BlockCommit, ChainRecord as CoreChainRecord, ChainRepository, ChainUpdate, IndexStorage,
     MonitorRecord as CoreMonitorRecord, MonitorRepository, NewChain, NewMonitor, RegisteredChain,
-    ResultRecord as CoreResultRecord, ResultRepository,
+    ResultRecord, ResultRepository,
 };
 use parseon_core::{CallTarget, Chain, Cursor, DecodedResult, EventTarget, MonitorId, Target};
 
-use super::dyn_table::{CallResultInput, EventResultInput, ResultRecord, SearchParams};
+use super::dyn_table::{CallResultInput, EventResultInput};
 use super::{chain_repo, dyn_table, monitor_repo, pg_types};
 
 #[derive(Clone)]
@@ -21,6 +21,7 @@ pub struct PostgresStorage {
 }
 
 impl PostgresStorage {
+    #[must_use]
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
@@ -48,12 +49,12 @@ impl PostgresStorage {
         }
     }
 
-    fn to_monitor(row: &monitor_repo::MonitorRecord) -> anyhow::Result<Monitor> {
-        let target = Self::target(row)?;
-        let filter = match (&row.filter_ast, row.filter_version) {
+    fn to_monitor(row: monitor_repo::MonitorRecord) -> anyhow::Result<Monitor> {
+        let target = Self::target(&row)?;
+        let filter = match (row.filter_ast, row.filter_version) {
             (None, None) => Filter::All,
             (Some(filter), Some(version)) => {
-                FilterDefinition { version, expression: filter.0.clone() }.compile(&target)?
+                FilterDefinition { version, expression: filter.0 }.compile(&target)?
             }
             _ => anyhow::bail!("monitor {} has incomplete filter state", row.id),
         };
@@ -75,7 +76,7 @@ impl PostgresStorage {
         })
     }
 
-    fn chain_record(row: chain_repo::ChainRecord) -> anyhow::Result<CoreChainRecord> {
+    fn chain_record(row: &chain_repo::ChainRecord) -> anyhow::Result<CoreChainRecord> {
         let rpc_url = row.rpc_url()?;
         Ok(CoreChainRecord {
             chain: Chain::new(pg_types::from_i64(row.chain_id, "chain id")?),
@@ -86,11 +87,11 @@ impl PostgresStorage {
         })
     }
 
-    fn monitor_record(row: monitor_repo::MonitorRecord) -> anyhow::Result<CoreMonitorRecord> {
-        let filter = match (row.filter_ast.as_ref(), row.filter_version) {
+    fn monitor_record(mut row: monitor_repo::MonitorRecord) -> anyhow::Result<CoreMonitorRecord> {
+        let filter = match (row.filter_ast.take(), row.filter_version) {
             (None, None) => None,
             (Some(filter), Some(version)) => {
-                Some(FilterDefinition { version, expression: filter.0.clone() })
+                Some(FilterDefinition { version, expression: filter.0 })
             }
             _ => anyhow::bail!("monitor {} has incomplete filter state", row.id),
         };
@@ -116,7 +117,11 @@ impl PostgresStorage {
 #[async_trait]
 impl IndexStorage for PostgresStorage {
     async fn load_monitors(&self, chain: Chain) -> anyhow::Result<Vec<Monitor>> {
-        monitor_repo::list(&self.pool, Some(chain.id)).await?.iter().map(Self::to_monitor).collect()
+        monitor_repo::list(&self.pool, Some(chain.id))
+            .await?
+            .into_iter()
+            .map(Self::to_monitor)
+            .collect()
     }
 
     async fn commit_block(&self, commit: &BlockCommit) -> anyhow::Result<()> {
@@ -137,7 +142,7 @@ impl IndexStorage for PostgresStorage {
         let block_number = pg_types::to_i64(commit.block_number, "block number")?;
         let chain_id = pg_types::to_i64(commit.chain.id, "chain id")?;
         let rows = sqlx::query_as::<_, monitor_repo::MonitorRecord>(
-            r#"WITH locked AS MATERIALIZED (
+            "WITH locked AS MATERIALIZED (
                  SELECT id FROM monitors
                  WHERE id = ANY($2) AND chain_id = $3
                  ORDER BY id FOR UPDATE
@@ -148,7 +153,7 @@ impl IndexStorage for PostgresStorage {
                    updated_at = NOW()
                FROM locked
                WHERE monitor.id = locked.id
-               RETURNING monitor.*"#,
+               RETURNING monitor.*",
         )
         .bind(block_number)
         .bind(&monitor_ids)
@@ -224,16 +229,16 @@ impl ChainRepository for PostgresStorage {
 
     async fn create_chain(&self, input: NewChain) -> anyhow::Result<CoreChainRecord> {
         Self::chain_record(
-            chain_repo::create(&self.pool, input.chain, &input.rpc_url, input.enabled).await?,
+            &chain_repo::create(&self.pool, input.chain, &input.rpc_url, input.enabled).await?,
         )
     }
 
     async fn list_chains(&self) -> anyhow::Result<Vec<CoreChainRecord>> {
-        chain_repo::list(&self.pool).await?.into_iter().map(Self::chain_record).collect()
+        chain_repo::list(&self.pool).await?.iter().map(Self::chain_record).collect()
     }
 
     async fn get_chain(&self, chain: Chain) -> anyhow::Result<CoreChainRecord> {
-        Self::chain_record(chain_repo::get(&self.pool, chain.id).await?)
+        Self::chain_record(&chain_repo::get(&self.pool, chain.id).await?)
     }
 
     async fn update_chain(
@@ -242,7 +247,7 @@ impl ChainRepository for PostgresStorage {
         update: ChainUpdate,
     ) -> anyhow::Result<CoreChainRecord> {
         Self::chain_record(
-            chain_repo::update(&self.pool, chain.id, update.rpc_url.as_ref(), update.enabled)
+            &chain_repo::update(&self.pool, chain.id, update.rpc_url.as_ref(), update.enabled)
                 .await?,
         )
     }
@@ -293,7 +298,7 @@ impl ResultRepository for PostgresStorage {
         &self,
         monitor: &CoreMonitorRecord,
         query: ResultQuery,
-    ) -> anyhow::Result<Vec<CoreResultRecord>> {
+    ) -> anyhow::Result<Vec<ResultRecord>> {
         let (kind, params) = match &monitor.target {
             Target::Call(target) => ("call", &target.inputs),
             Target::Event(target) => ("event", &target.params),
@@ -306,29 +311,14 @@ impl ResultRepository for PostgresStorage {
                 indexed: param.indexed,
             })
             .collect::<Vec<_>>();
-        Ok(dyn_table::query_results(
+        dyn_table::query_results(
             &self.pool,
             pg_types::to_monitor_id(monitor.id)?,
             kind,
             &schema,
-            &SearchParams { limit: query.limit, offset: query.offset },
+            query,
         )
-        .await?
-        .into_iter()
-        .map(|record| match record {
-            ResultRecord::Call(record) => CoreResultRecord::Call {
-                tx_hash: record.tx_hash,
-                block_number: record.block_number,
-                params: record.params,
-            },
-            ResultRecord::Event(record) => CoreResultRecord::Event {
-                tx_hash: record.tx_hash,
-                log_index: record.log_index,
-                block_number: record.block_number,
-                params: record.params,
-            },
-        })
-        .collect())
+        .await
     }
 }
 
@@ -342,7 +332,6 @@ mod tests {
     use super::*;
     use parseon_core::filter::Filter;
     use parseon_core::monitor::Monitor;
-    use parseon_core::ports::Storage;
 
     fn monitor(chain_id: u64) -> Monitor {
         Monitor {

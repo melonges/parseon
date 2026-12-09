@@ -131,7 +131,7 @@ impl MongoStorage {
             .drop_index(LEGACY_MONITOR_TARGET_INDEX)
             .await
         {
-            Ok(_) => Ok(()),
+            Ok(()) => Ok(()),
             Err(error) if missing_index(&error) => Ok(()),
             Err(error) => Err(error.into()),
         }
@@ -195,12 +195,12 @@ impl MongoStorage {
         }
     }
 
-    fn monitor(row: &MonitorDocument) -> AppResult<Monitor> {
-        let target = Self::target(row)?;
-        let filter = match (&row.filter_ast, row.filter_version) {
+    fn monitor(row: MonitorDocument) -> AppResult<Monitor> {
+        let target = Self::target(&row)?;
+        let filter = match (row.filter_ast, row.filter_version) {
             (None, None) => Filter::All,
             (Some(expression), Some(version)) => {
-                FilterDefinition { version, expression: expression.clone() }.compile(&target)?
+                FilterDefinition { version, expression }.compile(&target)?
             }
             _ => anyhow::bail!("monitor {} has incomplete filter state", row.id),
         };
@@ -217,7 +217,7 @@ impl MongoStorage {
         })
     }
 
-    fn chain_record(row: ChainDocument) -> AppResult<ChainRecord> {
+    fn chain_record(row: &ChainDocument) -> AppResult<ChainRecord> {
         Ok(ChainRecord {
             chain: Chain::new(from_i64(row.chain_id, "chain id")?),
             rpc_url: row.rpc_url.parse()?,
@@ -227,8 +227,8 @@ impl MongoStorage {
         })
     }
 
-    fn monitor_record(row: MonitorDocument) -> AppResult<MonitorRecord> {
-        let filter = match (row.filter_ast.clone(), row.filter_version) {
+    fn monitor_record(mut row: MonitorDocument) -> AppResult<MonitorRecord> {
+        let filter = match (row.filter_ast.take(), row.filter_version) {
             (None, None) => None,
             (Some(expression), Some(version)) => Some(FilterDefinition { version, expression }),
             _ => anyhow::bail!("monitor {} has incomplete filter state", row.id),
@@ -259,7 +259,7 @@ impl IndexStorage for MongoStorage {
             .await?;
         let mut monitors = Vec::new();
         while let Some(row) = rows.try_next().await? {
-            let monitor = Self::monitor(&row)?;
+            let monitor = Self::monitor(row)?;
             if monitor.enabled && !monitor.completed {
                 monitors.push(monitor);
             }
@@ -355,14 +355,14 @@ impl ChainRepository for MongoStorage {
             monitor_revision: 0,
         };
         drop(self.chains().insert_one(&row).await?);
-        Self::chain_record(row)
+        Self::chain_record(&row)
     }
 
     async fn list_chains(&self) -> AppResult<Vec<ChainRecord>> {
         let mut rows = self.chains().find(doc! {}).sort(doc! { "chain_id": 1 }).await?;
         let mut result = Vec::new();
         while let Some(row) = rows.try_next().await? {
-            result.push(Self::chain_record(row)?);
+            result.push(Self::chain_record(&row)?);
         }
         Ok(result)
     }
@@ -374,7 +374,7 @@ impl ChainRepository for MongoStorage {
             .find_one(doc! { "chain_id": id })
             .await?
             .ok_or_else(|| anyhow::anyhow!("chain {id} not found"))?;
-        Self::chain_record(row)
+        Self::chain_record(&row)
     }
 
     async fn update_chain(&self, chain: Chain, update: ChainUpdate) -> AppResult<ChainRecord> {
@@ -392,7 +392,7 @@ impl ChainRepository for MongoStorage {
             .return_document(ReturnDocument::After)
             .await?
             .ok_or_else(|| anyhow::anyhow!("chain {id} not found"))?;
-        Self::chain_record(row)
+        Self::chain_record(&row)
     }
 
     async fn delete_chain(&self, chain: Chain) -> AppResult<()> {
@@ -464,8 +464,8 @@ impl MonitorRepository for MongoStorage {
             cursor: None,
             completed: false,
             enabled: true,
-            filter_ast: input.filter.as_ref().map(|filter| filter.expression.clone()),
             filter_version: input.filter.as_ref().map(|filter| filter.version),
+            filter_ast: input.filter.map(|filter| filter.expression),
             created_at: now,
             updated_at: now,
         };
@@ -803,7 +803,6 @@ mod tests {
     use parseon_core::{DecodedCall, DecodedEvent};
 
     use super::*;
-    use parseon_core::ports::Storage;
 
     fn param(name: &str) -> AbiParam {
         AbiParam::new(name, parse_abi_type("uint256").unwrap()).unwrap()
@@ -897,9 +896,7 @@ mod tests {
         assert!(!supports_transactions(&doc! { "isWritablePrimary": true }));
     }
 
-    #[tokio::test]
-    #[ignore = "requires `docker compose --profile mongodb up -d`"]
-    async fn compose_crud_duplicate_targets_transactions_ordering_pagination_and_cascades() {
+    async fn connect_with_legacy_index() -> MongoStorage {
         let url: Url = std::env::var("MONGODB_TEST_URL")
             .unwrap_or_else(|_| "mongodb://localhost:27017/?replicaSet=rs0".into())
             .parse()
@@ -936,18 +933,19 @@ mod tests {
         let index_names = storage.monitors().list_index_names().await.unwrap();
         assert!(!index_names.iter().any(|name| name == LEGACY_MONITOR_TARGET_INDEX));
         assert!(index_names.iter().any(|name| name == MONITOR_TARGET_LOOKUP_INDEX));
-        let chain = Chain::new(8453);
+        storage
+    }
+
+    async fn create_chain_and_monitors(
+        storage: &MongoStorage,
+        chain: Chain,
+    ) -> (MonitorRecord, MonitorRecord, MonitorRecord) {
         let rpc_url: Url = "http://localhost:4000/main/evm/8453".parse().unwrap();
         storage
             .create_chain(NewChain { chain, rpc_url: rpc_url.clone(), enabled: true })
             .await
             .unwrap();
-        assert!(
-            storage
-                .create_chain(NewChain { chain, rpc_url: rpc_url.clone(), enabled: true })
-                .await
-                .is_err()
-        );
+        assert!(storage.create_chain(NewChain { chain, rpc_url, enabled: true }).await.is_err());
         assert_eq!(storage.list_chains().await.unwrap().len(), 1);
         assert!(
             !storage
@@ -962,13 +960,7 @@ mod tests {
             selector: Selector::repeat_byte(2),
             inputs: Vec::new(),
         });
-        let input = NewMonitor {
-            chain,
-            target: target.clone(),
-            start_block: 10,
-            end_block: None,
-            filter: None,
-        };
+        let input = NewMonitor { chain, target, start_block: 10, end_block: None, filter: None };
         let monitor = storage.create_monitor(input.clone()).await.unwrap();
         assert_eq!(monitor.id.get(), 1);
         let duplicate_monitor = storage.create_monitor(input).await.unwrap();
@@ -989,6 +981,26 @@ mod tests {
             .unwrap();
         assert_eq!(event.id.get(), 3);
 
+        (monitor, duplicate_monitor, event)
+    }
+
+    fn call(monitor_id: MonitorId, hash: u8, block_number: u64) -> DecodedResult {
+        DecodedResult::Call(DecodedCall {
+            monitor_id,
+            block_number,
+            transaction_hash: B256::repeat_byte(hash),
+            from: Address::repeat_byte(5),
+            to: Address::repeat_byte(1),
+            params: Vec::new(),
+        })
+    }
+
+    async fn check_call_commits(
+        storage: &MongoStorage,
+        chain: Chain,
+        monitor: &MonitorRecord,
+        duplicate_monitor: &MonitorRecord,
+    ) -> Arc<Monitor> {
         let mut runtime_monitors = storage
             .load_monitors(chain)
             .await
@@ -998,16 +1010,6 @@ mod tests {
             .collect::<HashMap<_, _>>();
         let runtime_monitor = runtime_monitors.remove(&monitor.id).unwrap();
         let runtime_duplicate = runtime_monitors.remove(&duplicate_monitor.id).unwrap();
-        let call = |monitor_id, hash: u8, block_number| {
-            DecodedResult::Call(DecodedCall {
-                monitor_id,
-                block_number,
-                transaction_hash: B256::repeat_byte(hash),
-                from: Address::repeat_byte(5),
-                to: Address::repeat_byte(1),
-                params: Vec::new(),
-            })
-        };
         for (hash, block_number) in [(1, 10), (2, 11), (3, 12)] {
             let mut monitors = vec![Arc::clone(&runtime_monitor)];
             let mut results = vec![call(monitor.id, hash, block_number)];
@@ -1033,14 +1035,14 @@ mod tests {
             "duplicate result must roll back cursor advancement"
         );
         let page = storage
-            .query_results(&monitor, ResultQuery { limit: PageLimit::new(1), offset: 1 })
+            .query_results(monitor, ResultQuery { limit: PageLimit::new(1), offset: 1 })
             .await
             .unwrap();
         assert!(matches!(page.as_slice(), [ResultRecord::Call { block_number: 11, .. }]));
         assert!(matches!(
             storage
                 .query_results(
-                    &duplicate_monitor,
+                    duplicate_monitor,
                     ResultQuery { limit: PageLimit::new(1), offset: 0 }
                 )
                 .await
@@ -1067,17 +1069,26 @@ mod tests {
         };
         assert!(storage.commit_block(&cross_chain_commit).await.is_err());
 
-        let deleting = storage.clone();
-        let committing = storage.clone();
+        runtime_monitor
+    }
+
+    #[tokio::test]
+    #[ignore = "requires `docker compose --profile mongodb up -d`"]
+    async fn compose_crud_duplicate_targets_transactions_ordering_pagination_and_cascades() {
+        let storage = connect_with_legacy_index().await;
+        let chain = Chain::new(8453);
+        let (monitor, duplicate_monitor, event) = create_chain_and_monitors(&storage, chain).await;
+        let runtime_monitor =
+            check_call_commits(&storage, chain, &monitor, &duplicate_monitor).await;
         let concurrent_commit = BlockCommit {
             chain,
             block_number: 13,
-            monitors: vec![Arc::clone(&runtime_monitor)],
+            monitors: vec![runtime_monitor],
             results: vec![call(monitor.id, 4, 13)],
         };
         let (deleted, committed) = tokio::join!(
-            deleting.delete_monitor(monitor.id),
-            committing.commit_block(&concurrent_commit)
+            storage.delete_monitor(monitor.id),
+            storage.commit_block(&concurrent_commit)
         );
         deleted.unwrap();
         drop(committed);

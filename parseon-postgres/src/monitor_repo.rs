@@ -72,9 +72,10 @@ pub(crate) async fn create_prepared(pool: &PgPool, input: &NewMonitor) -> AppRes
     let start_block = pg_types::to_i64(input.start_block, "start block")?;
     let end_block =
         input.end_block.map(|block| pg_types::to_i64(block, "end block")).transpose()?;
-    let (filter_ast, filter_version) = input.filter.as_ref().map_or((None, None), |filter| {
-        (Some(Json(filter.expression.clone())), Some(filter.version))
-    });
+    let (filter_ast, filter_version) = input
+        .filter
+        .as_ref()
+        .map_or((None, None), |filter| (Some(Json(&filter.expression)), Some(filter.version)));
     let mut tx = pool.begin().await?;
     let chain_exists: Option<i64> =
         sqlx::query_scalar("SELECT chain_id FROM chains WHERE chain_id = $1 FOR KEY SHARE")
@@ -83,17 +84,17 @@ pub(crate) async fn create_prepared(pool: &PgPool, input: &NewMonitor) -> AppRes
             .await?;
     anyhow::ensure!(chain_exists.is_some(), "chain {} not found", input.chain.id);
     let row = sqlx::query_as::<_, MonitorRecord>(
-        r#"INSERT INTO monitors
+        "INSERT INTO monitors
              (chain_id, address, kind, signature_hash, param_schema, start_block, end_block,
               filter_ast, filter_version)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-           RETURNING *"#,
+           RETURNING *",
     )
     .bind(chain_id)
     .bind(address)
     .bind(kind.as_str())
     .bind(signature_hash)
-    .bind(Json(params.clone()))
+    .bind(Json(&params))
     .bind(start_block)
     .bind(end_block)
     .bind(filter_ast)
@@ -157,10 +158,10 @@ pub(crate) async fn set_enabled(
 ) -> AppResult<MonitorRecord> {
     let id = pg_types::to_monitor_id(id)?;
     let row = sqlx::query_as::<_, MonitorRecord>(
-        r#"UPDATE monitors
+        "UPDATE monitors
              SET enabled = $1, updated_at = NOW()
            WHERE id = $2
-           RETURNING *"#,
+           RETURNING *",
     )
     .bind(enabled)
     .bind(id)
