@@ -1,17 +1,7 @@
-//! A tiny ordered concurrency primitive used by the worker.
-//!
-//! [`ordered`] runs an iterator of futures with a bounded concurrency level
-//! while preserving the input order in the output stream. The worker uses it to
-//! prepare blocks concurrently but commit them in block-number order.
-
 use std::future::Future;
 
 use futures_util::{Stream, StreamExt, stream};
 
-/// Runs `futures` with at most `concurrency` futures in flight at a time,
-/// yielding each future's output in the same order as the input.
-///
-/// `concurrency` is clamped to a minimum of 1 so a zero value is safe.
 pub fn ordered<F>(
     futures: impl IntoIterator<Item = F>,
     concurrency: usize,
@@ -40,7 +30,7 @@ mod tests {
             async move {
                 let in_flight = current.fetch_add(1, Ordering::SeqCst) + 1;
                 maximum.fetch_max(in_flight, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis((8 - value) as u64)).await;
+                tokio::time::sleep(Duration::from_millis(8 - value)).await;
                 current.fetch_sub(1, Ordering::SeqCst);
                 value
             }

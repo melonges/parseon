@@ -27,21 +27,21 @@ async fn run_filters(filter: Filter, event: bool, concurrency: usize) -> usize {
         let filter = filter.clone();
         async move {
             tokio::task::yield_now().await;
-            (0..256)
+            (0..=u8::MAX)
                 .filter(|index| {
                     let params = [DecodedValue::Uint(U256::from(*index))];
                     let context = if event {
                         FilterContext::Event {
                             block_number,
-                            tx_hash: B256::repeat_byte(*index as u8),
+                            tx_hash: B256::repeat_byte(*index),
                             emitter: Address::ZERO,
-                            log_index: *index,
+                            log_index: u64::from(*index),
                             params: &params,
                         }
                     } else {
                         FilterContext::Call {
                             block_number,
-                            tx_hash: B256::repeat_byte(*index as u8),
+                            tx_hash: B256::repeat_byte(*index),
                             from: Address::ZERO,
                             to: Address::ZERO,
                             params: &params,
@@ -144,16 +144,18 @@ fn benchmark(c: &mut Criterion) {
         b.iter(|| {
             FilterDefinition::prepare(call_leaf_source.clone(), &call)
                 .expect("valid benchmark filter")
-        })
+        });
     });
     compile_group.bench_function("event_leaf", |b| {
         b.iter(|| {
             FilterDefinition::prepare(event_leaf_source.clone(), &event)
                 .expect("valid benchmark filter")
-        })
+        });
     });
     compile_group.finish();
+}
 
+fn benchmark_decoding(c: &mut Criterion) {
     let decode_params = vec![
         AbiParam::new("owner", DynSolType::Address).expect("valid address parameter"),
         AbiParam::new("value", DynSolType::Uint(256)).expect("valid uint parameter"),
@@ -165,20 +167,24 @@ fn benchmark(c: &mut Criterion) {
     let mut decode_group = c.benchmark_group("abi_decode");
     decode_group.throughput(Throughput::Elements(1));
     decode_group.bench_function("compile_each_call", |b| {
-        b.iter(|| decode_calldata(black_box(&decode_params), black_box(&calldata)))
+        b.iter(|| decode_calldata(black_box(&decode_params), black_box(&calldata)));
     });
     decode_group
         .bench_function("reuse_compiled", |b| b.iter(|| decoder.decode(black_box(&calldata))));
     decode_group.finish();
+}
 
+fn benchmark_sharing(c: &mut Criterion) {
     let block = Arc::new(SourceBlock {
         number: 1,
-        transactions: (0_u16..1_000)
+        transactions: (0..=u8::MAX)
+            .cycle()
+            .take(1_000)
             .map(|index| BlockTransaction {
-                hash: B256::with_last_byte(index as u8),
+                hash: B256::with_last_byte(index),
                 from: Address::ZERO,
                 to: Address::repeat_byte(1),
-                input: Bytes::from(vec![index as u8; 256]),
+                input: Bytes::from(vec![index; 256]),
             })
             .collect(),
     });
@@ -193,5 +199,5 @@ fn benchmark(c: &mut Criterion) {
     sharing_group.finish();
 }
 
-criterion_group!(benches, benchmark);
+criterion_group!(benches, benchmark, benchmark_decoding, benchmark_sharing);
 criterion_main!(benches);

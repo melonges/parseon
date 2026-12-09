@@ -1,11 +1,3 @@
-//! In-process worker status snapshots.
-//!
-//! Each chain worker maintains a [`ChainStatus`] that the HTTP API reads via
-//! [`RuntimeStatus::snapshot`]. Status updates are frequent (every poll) and
-//! reads are frequent (every `/status` request), so [`ChainStatus`] uses
-//! lock-free [`ArcSwap`] for its snapshot and [`RuntimeStatus`] uses a
-//! `parking_lot` RwLock for the chain-keyed map.
-
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -15,49 +7,31 @@ use parking_lot::RwLock;
 use crate::{BlockNumber, ChainId};
 use chrono::{DateTime, Utc};
 
-/// Lifecycle state of one chain worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerState {
-    /// The worker has started but has not completed its first poll.
     Starting,
-    /// The worker's latest poll succeeded.
     Running,
-    /// Source validation or the worker's latest poll failed.
     Degraded,
-    /// The chain is disabled and has no worker.
     Disabled,
 }
 
-/// A point-in-time view of one chain worker's state.
 #[derive(Debug, Clone)]
 pub struct ChainStatusSnapshot {
-    /// EIP-155 chain ID.
     pub chain_id: ChainId,
-    /// Whether the chain runs a worker.
     pub enabled: bool,
-    /// Latest finalized head observed by the worker, if any.
     pub finalized_head: Option<BlockNumber>,
-    /// Current worker lifecycle state.
     pub worker_state: WorkerState,
-    /// When the worker's last poll succeeded, if ever.
     pub last_successful_poll_at: Option<DateTime<Utc>>,
-    /// Last error message, if the worker is degraded. Private endpoint URLs
-    /// are scrubbed before this is set.
     pub last_error: Option<String>,
 }
 
-/// Lock-free, chain-scoped worker status.
-///
-/// `record_success` and `record_error` replace the snapshot atomically;
-/// `snapshot` loads the current snapshot without taking a lock.
 #[derive(Debug, Clone)]
 pub struct ChainStatus {
     inner: Arc<ArcSwap<ChainStatusSnapshot>>,
 }
 
 impl ChainStatus {
-    /// Creates a status in the [`WorkerState::Starting`] state with an optional
-    /// `finalized_head` observed during source validation.
+    #[must_use]
     pub fn starting(chain_id: ChainId, finalized_head: Option<BlockNumber>) -> Self {
         Self::new(ChainStatusSnapshot {
             chain_id,
@@ -69,9 +43,8 @@ impl ChainStatus {
         })
     }
 
-    /// Creates a status in the [`WorkerState::Running`] state with the given
-    /// `finalized_head`. Used in tests.
     #[cfg(test)]
+    #[must_use]
     pub fn running(chain_id: ChainId, finalized_head: BlockNumber) -> Self {
         Self::new(ChainStatusSnapshot {
             chain_id,
@@ -83,8 +56,7 @@ impl ChainStatus {
         })
     }
 
-    /// Creates a status in the [`WorkerState::Disabled`] state. The supervisor
-    /// uses this for chains registered with `enabled = false`.
+    #[must_use]
     pub fn disabled(chain_id: ChainId) -> Self {
         Self::new(ChainStatusSnapshot {
             chain_id,
@@ -96,9 +68,6 @@ impl ChainStatus {
         })
     }
 
-    /// Creates a status in the [`WorkerState::Degraded`] state with `message`
-    /// as the last error. The supervisor uses this when source validation
-    /// fails before a worker starts.
     pub fn degraded(chain_id: ChainId, message: impl Into<String>) -> Self {
         Self::new(ChainStatusSnapshot {
             chain_id,
@@ -114,8 +83,6 @@ impl ChainStatus {
         Self { inner: Arc::new(ArcSwap::from_pointee(snapshot)) }
     }
 
-    /// Atomically records a successful poll at `finalized_head`, clearing any
-    /// prior error and transitioning to [`WorkerState::Running`].
     pub fn record_success(&self, finalized_head: BlockNumber) {
         let prev = self.inner.load();
         let next = ChainStatusSnapshot {
@@ -129,10 +96,10 @@ impl ChainStatus {
         self.inner.store(Arc::new(next));
     }
 
-    /// Atomically records a worker error, transitioning to
-    /// [`WorkerState::Degraded`] and storing a scrubbed `message`. Returns the
-    /// scrubbed message so the caller can log it without re-running the
-    /// scrubbing logic.
+    #[expect(
+        clippy::must_use_candidate,
+        reason = "Callers can record a status error without logging its message"
+    )]
     pub fn record_error(&self, error: &anyhow::Error) -> String {
         let message = safe_error_message(error);
         let prev = self.inner.load();
@@ -148,48 +115,31 @@ impl ChainStatus {
         message
     }
 
-    /// Loads the current snapshot. Lock-free.
+    #[must_use]
     pub fn snapshot(&self) -> ChainStatusSnapshot {
         (**self.inner.load()).clone()
     }
 }
 
-/// The runtime registry of all chain worker statuses, keyed by chain ID.
-///
-/// Reads via [`RuntimeStatus::snapshot`] take a read lock on the underlying
-/// `BTreeMap`; writes via [`RuntimeStatus::replace`] take a write lock. The
-/// map is sorted by chain ID so [`RuntimeStatus::snapshot`] returns snapshots
-/// in chain-ID order.
 #[derive(Debug, Clone, Default)]
 pub struct RuntimeStatus {
     inner: Arc<RwLock<BTreeMap<ChainId, ChainStatus>>>,
 }
 
 impl RuntimeStatus {
-    /// Inserts or replaces the status for `status.snapshot().chain_id`.
     pub fn replace(&self, status: ChainStatus) {
         self.inner.write().insert(status.snapshot().chain_id, status);
     }
 
-    /// Removes the status for `chain_id`, if present.
     pub fn remove(&self, chain_id: ChainId) {
         self.inner.write().remove(&chain_id);
     }
 
-    /// Returns one snapshot per registered chain, sorted by chain ID.
     pub fn snapshot(&self) -> Vec<ChainStatusSnapshot> {
         self.inner.read().values().map(ChainStatus::snapshot).collect()
     }
 }
 
-/// Scrubs private endpoint URLs out of `error` before storing it as a public
-/// status message.
-///
-/// `BlockSourceRequestError` is the marker type the RPC adapter wraps
-/// transport failures in; any error whose chain includes one is replaced with
-/// the generic `"block source request failed"` so that endpoint URLs never
-/// leak through `/status`. Other errors are formatted with `anyhow`'s
-/// `{error:#}` (which preserves the causal chain).
 fn safe_error_message(error: &anyhow::Error) -> String {
     if error
         .chain()

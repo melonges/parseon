@@ -9,12 +9,13 @@ All notable changes to Parseon are documented in this file.
 - Apply chain creation, enable/disable, and deletion to running workers without restarting Parseon; deletions stop the worker before removing its data.
 - Rotate a chain's RPC endpoint URL in place on the running worker via Alloy's `Http::set_url`, resetting endpoint capability probes while keeping the cached chain ID; sources that cannot rotate restart their worker instead.
 - Allow multiple monitors to target the same chain, contract, and function selector or event topic while retaining independent ranges, filters, cursors, and result storage.
-- Document every public `parseon-core` item with crate-level, module-level, and item-level rustdoc, and publish package metadata (`description`, `keywords`, `categories`) for crates.io discoverability.
+- Publish `parseon-core` package metadata (`description`, `keywords`, `categories`) for crates.io discoverability.
 - Adopt `rustc-hash`, `parking_lot`, and `arc-swap` in `parseon-core` for faster monitor-target lookups, non-poisoning status locks, and lock-free status snapshots.
 - Add `scripts/gen_erpc.py` to regenerate `erpc.yaml` from chainlist.org with the top N mainnet EVM chains by TVL, probe each candidate URL with `eth_getBlockByNumber(["latest", false])`, rank endpoints by chainlist.org's height-then-latency algorithm, and ship the top 5 (Ethereum, Base, BNB, Arbitrum, Ink) as explicit `networks`/`upstreams` ordered best-first with shared failsafe and state-poller defaults.
 
 ### Changed
 
+- Enable pedantic Clippy checks across the workspace and remove comments from tracked Rust sources. Generated Rust API docs now contain signatures without explanatory prose.
 - Pin the Compose eRPC image to the `0.1.1` release tag, set a 3 GiB container memory limit with `GOMEMLIMIT=2700MiB`, add `restart: unless-stopped`, and invoke `/erpc-server` explicitly so the distroless image starts correctly.
 - Reuse matching RPC data and compatible ABI decoders across overlapping monitor targets before applying each monitor's filter and persisting its own results.
 - Isolate ABI decode failures to the affected monitor layout so an incompatible definition cannot stall other monitors on the chain.

@@ -1,15 +1,3 @@
-//! Per-poll monitor index and call/event decoding.
-//!
-//! [`MonitorIndex`] is rebuilt every poll from the monitor list loaded by
-//! storage. It hashes call targets by `(address, selector)` and event targets
-//! by `(address, topic0)`, then groups overlapping monitors by compatible ABI
-//! wire layout. Matching source data is decoded once per layout and fanned out
-//! to every covering monitor in that group.
-//!
-//! [`decode_calls`] and [`decode_events`] consume one block's worth of
-//! transactions or logs, filter by the current block plan's monitor indices,
-//! decode the matching ABI payloads, and apply each monitor's compiled filter.
-
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
@@ -61,8 +49,9 @@ impl MonitorIndex {
         for (index, monitor) in monitors.iter().enumerate() {
             match &monitor.target {
                 Target::Call(target) => {
-                    let layout =
-                        CallLayout(target.inputs.iter().map(|param| param.sol_type()).collect());
+                    let layout = CallLayout(
+                        target.inputs.iter().map(crate::abi::AbiParam::sol_type).collect(),
+                    );
                     let layouts = calls
                         .entry((target.address, target.selector))
                         .or_insert_with(FxHashMap::default);

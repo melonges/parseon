@@ -13,6 +13,11 @@
 - Agents may run all verification commands. Prefer Cargo's `-q` flag to suppress successful compilation progress while preserving diagnostics and test failures.
 - No CI exists; run format, lint, and test checks before handing off code changes.
 
+## Rust source policy
+
+- Keep tracked Rust files free of comments, including Rustdoc. This applies to tests and benchmarks too. Put explanatory prose in Markdown, CLI help in Clap attributes, and OpenAPI field descriptions in Utoipa schema builders.
+- The workspace enables Clippy's pedantic group with exemptions for `missing_errors_doc` and `missing_panics_doc`. For intentional behavior or a public contract that conflicts with a lint, use a narrowly scoped `#[expect(..., reason = "...")]`.
+
 ## Git commits
 
 - Use Conventional Commits: `<type>[optional scope][!]: <description>`.

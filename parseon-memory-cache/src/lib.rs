@@ -11,6 +11,7 @@ pub struct MemoryBlockCache {
 }
 
 impl MemoryBlockCache {
+    #[must_use]
     pub fn new(capacity: NonZeroUsize) -> Self {
         let max_capacity = u64::try_from(capacity.get()).unwrap_or(u64::MAX);
         Self {
@@ -43,6 +44,7 @@ pub struct MemoryBlockCacheFactory {
 }
 
 impl MemoryBlockCacheFactory {
+    #[must_use]
     pub fn new(capacity: usize) -> Self {
         Self { capacity }
     }
