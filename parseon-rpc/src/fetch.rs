@@ -19,7 +19,6 @@ pub(crate) enum BlockReceiptsResponseError {
     MissingTransaction(TxHash),
 }
 
-/// Fetch the transaction fields needed for monitor matching.
 pub(crate) async fn fetch_block(
     provider: &HttpProvider,
     block_number: u64,
@@ -80,10 +79,15 @@ pub(crate) async fn fetch_receipt(
     provider: &HttpProvider,
     transaction_hash: TxHash,
 ) -> anyhow::Result<ExecutionOutcome> {
-    let receipt = provider
-        .get_transaction_receipt(transaction_hash)
-        .await?
-        .with_context(|| format!("receipt for {transaction_hash} not found"))?;
+    let receipt = provider.get_transaction_receipt(transaction_hash).await?;
+    receipt_outcome(transaction_hash, receipt.as_ref())
+}
+
+fn receipt_outcome(
+    transaction_hash: TxHash,
+    receipt: Option<&AnyTransactionReceipt>,
+) -> anyhow::Result<ExecutionOutcome> {
+    let receipt = receipt.with_context(|| format!("receipt for {transaction_hash} not found"))?;
     anyhow::ensure!(
         receipt.transaction_hash() == transaction_hash,
         "receipt response hash does not match request {transaction_hash}"
@@ -111,13 +115,7 @@ pub(crate) async fn fetch_receipt_batch(
 
     let mut out = Vec::with_capacity(transaction_hashes.len());
     for (transaction_hash, waiter) in transaction_hashes.iter().copied().zip(waiters) {
-        let receipt =
-            waiter.await?.with_context(|| format!("receipt for {transaction_hash} not found"))?;
-        anyhow::ensure!(
-            receipt.transaction_hash() == transaction_hash,
-            "receipt response hash does not match request {transaction_hash}"
-        );
-        out.push(ExecutionOutcome { transaction_hash, succeeded: receipt.status() });
+        out.push(receipt_outcome(transaction_hash, waiter.await?.as_ref())?);
     }
     Ok(out)
 }

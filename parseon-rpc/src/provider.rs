@@ -48,8 +48,6 @@ impl Default for RpcConfig {
 
 pub struct JsonRpcBlockSource {
     provider: HttpProvider,
-    /// Shared transport behind `provider`, kept for in-place RPC URL
-    /// rotation. `None` only in tests with a mocked transport.
     transport: Option<RotatingHttp>,
     request_concurrency: usize,
     batch_size: usize,
@@ -73,6 +71,7 @@ impl Default for JsonRpcBlockSourceFactory {
 }
 
 impl JsonRpcBlockSourceFactory {
+    #[must_use]
     pub fn new(config: RpcConfig, telemetry: Arc<dyn Telemetry>) -> Self {
         Self { config, telemetry }
     }
@@ -94,8 +93,6 @@ impl JsonRpcBlockSource {
         Ok(Self::with_transport(provider, Some(transport), config, telemetry))
     }
 
-    /// Builds a source over a provider with a mocked transport (no live
-    /// transport to rotate).
     #[cfg(test)]
     fn with_provider(
         provider: HttpProvider,
@@ -161,11 +158,12 @@ impl JsonRpcBlockSource {
         transaction_hashes: &[TxHash],
     ) -> anyhow::Result<Vec<ExecutionOutcome>> {
         let mut receipts =
-            stream::iter(transaction_hashes.iter().copied().map(|transaction_hash| async move {
-                self.observed("receipts", "single", async {
-                    fetch::fetch_receipt(&self.provider, transaction_hash).await
-                })
-                .await
+            stream::iter(transaction_hashes.iter().copied().map(|transaction_hash| {
+                self.observed(
+                    "receipts",
+                    "single",
+                    fetch::fetch_receipt(&self.provider, transaction_hash),
+                )
             }))
             .buffered(self.request_concurrency);
         let mut out = Vec::with_capacity(transaction_hashes.len());
@@ -179,16 +177,11 @@ impl JsonRpcBlockSource {
         &self,
         transaction_hashes: &[TxHash],
     ) -> anyhow::Result<Vec<ExecutionOutcome>> {
-        let ranges = (0..transaction_hashes.len())
-            .step_by(self.batch_size)
-            .map(|start| start..(start + self.batch_size).min(transaction_hashes.len()))
-            .collect::<Vec<_>>();
-        let mut batches = stream::iter(ranges.into_iter().map(|range| async move {
-            let chunk = &transaction_hashes[range];
-            self.observed("receipts", "batch", async {
-                fetch::fetch_receipt_batch(&self.provider, chunk).await
-            })
-            .await
+        let starts = (0..transaction_hashes.len()).step_by(self.batch_size);
+        let mut batches = stream::iter(starts.map(|start| {
+            let end = start.saturating_add(self.batch_size).min(transaction_hashes.len());
+            let chunk = &transaction_hashes[start..end];
+            self.observed("receipts", "batch", fetch::fetch_receipt_batch(&self.provider, chunk))
         }))
         .buffered(self.request_concurrency);
         let mut out = Vec::with_capacity(transaction_hashes.len());
@@ -291,7 +284,7 @@ impl JsonRpcBlockSource {
             {
                 Ok(mut fetched) => logs.append(&mut fetched),
                 Err(error) if log_range_limited(&error) && range.start() < range.end() => {
-                    let middle = range.start() + (range.end() - range.start()) / 2;
+                    let middle = range.start().midpoint(range.end());
                     let left = parseon_core::ports::BlockRange::new(range.start(), middle)
                         .expect("split log range is ordered");
                     let right = parseon_core::ports::BlockRange::new(middle + 1, range.end())
@@ -386,9 +379,6 @@ impl BlockSource for JsonRpcBlockSource {
         let transport =
             self.transport.as_ref().context("RPC URL rotation requires a live HTTP transport")?;
         transport.set_url(rpc_url.clone());
-        // Endpoint capabilities (batching, block receipts) may differ on the
-        // new URL; re-probe them. The cached chain ID stays valid because
-        // callers guarantee the new URL serves the same chain.
         self.batch_capability.store(CAPABILITY_UNKNOWN, Ordering::Relaxed);
         self.block_receipts_capability.store(CAPABILITY_UNKNOWN, Ordering::Relaxed);
         Ok(())
@@ -547,7 +537,7 @@ mod tests {
             "data": "0x",
             "blockHash": format!("{:#x}", B256::repeat_byte(9)),
             "blockNumber": format!("0x{block_number:x}"),
-            "transactionHash": format!("{:#x}", B256::repeat_byte(block_number as u8)),
+            "transactionHash": format!("{:#x}", B256::repeat_byte(block_number.to_le_bytes()[0])),
             "transactionIndex": "0x0",
             "logIndex": format!("0x{log_index:x}"),
             "removed": false
