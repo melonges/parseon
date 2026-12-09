@@ -1,11 +1,3 @@
-//! Worker integration tests.
-//!
-//! These tests exercise [`super::run_once`] and [`super::probe_source`] against
-//! in-process fakes for storage, block source, cache, and sink. They cover
-//! cancellation, cursor progress, event-window log fetching, sink submission
-//! ordering, cross-chain isolation, status transitions, concurrent
-//! preparation with ordered commits, and failure isolation.
-
 use std::collections::HashMap;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;

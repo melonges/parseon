@@ -1,10 +1,3 @@
-//! Shared fakes for supervisor and application-service tests.
-//!
-//! The fakes are behavioral, not mocks: [`TestSource`] answers source probes
-//! and records RPC URL rotations, [`TestStorage`] keeps the chain registry in
-//! memory and counts monitor loads so tests can observe whether a worker is
-//! polling, and [`TestContext`] wires them into supervisor dependencies.
-
 use std::collections::HashMap;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
@@ -27,12 +20,10 @@ use crate::status::RuntimeStatus;
 use crate::supervisor::{Supervisor, SupervisorConfig, SupervisorDependencies, SupervisorHandle};
 use crate::{BlockNumber, Chain, ChainId, ExecutionOutcome, MonitorId, SourceBlock, TxHash, Url};
 
-/// Parses a test RPC URL.
 pub(crate) fn url(value: &str) -> Url {
     Url::parse(value).expect("test URL parses")
 }
 
-/// Waits until `condition` holds, failing after a generous timeout.
 pub(crate) async fn wait_for(mut condition: impl FnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while !condition() {
@@ -43,7 +34,6 @@ pub(crate) async fn wait_for(mut condition: impl FnMut() -> bool) {
     .expect("condition met within timeout");
 }
 
-/// A fake block source that answers probes and records URL rotations.
 pub(crate) struct TestSource {
     chain_id: u64,
     finalized_head: BlockNumber,
@@ -83,8 +73,6 @@ impl BlockSource for TestSource {
     }
 }
 
-/// A fake block source factory handing out [`TestSource`]s that share one
-/// rotation log.
 #[derive(Clone)]
 pub(crate) struct TestSourceFactory {
     chain_id: u64,
@@ -95,7 +83,6 @@ pub(crate) struct TestSourceFactory {
 }
 
 impl TestSourceFactory {
-    /// Every URL a connected source was asked to rotate to, in order.
     pub(crate) fn rotations(&self) -> Vec<Url> {
         self.rotations.lock().clone()
     }
@@ -113,8 +100,6 @@ impl BlockSourceFactory for TestSourceFactory {
     }
 }
 
-/// In-memory storage fake: a working chain registry plus a monitor-load
-/// counter that reveals whether any worker is polling.
 #[derive(Default)]
 pub(crate) struct TestStorage {
     chains: Mutex<HashMap<ChainId, ChainRecord>>,
@@ -123,7 +108,6 @@ pub(crate) struct TestStorage {
     load_monitor_calls: AtomicUsize,
 }
 
-/// One-shot barrier used to hold a fake storage operation after persistence.
 pub(crate) struct OperationPause {
     reached: Semaphore,
     resume: Semaphore,
@@ -135,30 +119,24 @@ impl OperationPause {
         self.resume.acquire().await.expect("pause remains open").forget();
     }
 
-    /// Waits until the paused operation has persisted its change.
     pub(crate) async fn wait_until_reached(&self) {
         self.reached.acquire().await.expect("pause remains open").forget();
     }
 
-    /// Allows the paused operation to return.
     pub(crate) fn resume(&self) {
         self.resume.add_permits(1);
     }
 }
 
 impl TestStorage {
-    /// Chain IDs passed to [`ChainRepository::delete_chain`], in order.
     pub(crate) fn deleted_chains(&self) -> Vec<ChainId> {
         self.deleted.lock().clone()
     }
 
-    /// How many times workers loaded monitors so far.
     pub(crate) fn load_monitor_calls(&self) -> usize {
         self.load_monitor_calls.load(Ordering::Relaxed)
     }
 
-    /// Pauses the next chain update after its record is changed but before the
-    /// repository call returns to the service.
     pub(crate) fn pause_next_update(&self) -> Arc<OperationPause> {
         let pause =
             Arc::new(OperationPause { reached: Semaphore::new(0), resume: Semaphore::new(0) });
@@ -303,14 +281,9 @@ impl BlockCacheFactory for TestCacheFactory {
     }
 }
 
-/// Wiring helper: one storage fake, one source factory, one status registry,
-/// and constructors for supervisor configs, dependencies, and handles.
 pub(crate) struct TestContext {
-    /// Storage fake shared with every worker the supervisor starts.
     pub(crate) storage: Arc<TestStorage>,
-    /// Source factory fake; inspect `rotations()` after applying URL changes.
     pub(crate) sources: TestSourceFactory,
-    /// Status registry shared with the supervisor.
     pub(crate) statuses: RuntimeStatus,
 }
 
@@ -329,22 +302,19 @@ impl TestContext {
         }
     }
 
-    /// Sources handed out by this context refuse in-place URL rotation.
     pub(crate) fn without_rotation(mut self) -> Self {
         self.sources.rotation_supported = false;
         self
     }
 
-    /// Sources handed out by this context fail validation probes.
     pub(crate) fn failing_probe(mut self) -> Self {
         self.sources.fail_probe = true;
         self
     }
 
-    pub(crate) fn config(&self) -> SupervisorConfig {
+    pub(crate) fn config() -> SupervisorConfig {
         SupervisorConfig {
             batch_size: NonZeroU64::new(10).expect("non-zero"),
-            // A short interval keeps worker-driven assertions responsive.
             poll_interval: Duration::from_millis(5),
             block_concurrency: NonZeroUsize::new(2).expect("non-zero"),
             storage_write_concurrency: NonZeroUsize::new(2).expect("non-zero"),
@@ -362,9 +332,7 @@ impl TestContext {
         }
     }
 
-    /// A fresh supervisor handle over this context's fakes, with no startup
-    /// chains.
     pub(crate) fn handle(&self) -> SupervisorHandle {
-        Supervisor::new(self.config(), Vec::new(), self.dependencies()).handle()
+        Supervisor::new(Self::config(), Vec::new(), self.dependencies()).handle()
     }
 }

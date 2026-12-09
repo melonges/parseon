@@ -1,17 +1,3 @@
-//! Block preparation: fetching, decoding, and window planning.
-//!
-//! This module owns the read-and-decode side of the worker pipeline:
-//! - [`plan_windows`] groups contiguous block plans into windows of at most
-//!   `batch_size` blocks so the block source can fetch logs for an entire
-//!   window in one request.
-//! - [`log_query`] builds an exact-target [`LogQuery`] for one window.
-//! - [`prepare_calls`] fetches one block, finds matching call targets, fetches
-//!   their execution outcomes, and decodes the calldata.
-//! - [`prepare_event_window`] concurrently prepares calls for every block in a
-//!   window while fetching the window's logs in one request.
-//! - [`finish_prepared`] attaches decoded events to a prepared-calls block and
-//!   resolves the monitor Arcs needed for the commit.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -19,55 +5,35 @@ use std::sync::Arc;
 use futures_util::StreamExt;
 
 use super::indexer::{self, MonitorIndex};
-use super::scheduler::{self, BlockPlan};
+use super::scheduler::BlockPlan;
 use super::{PollContext, WorkerConfig};
 use crate::monitor::Monitor;
 use crate::pipeline;
-use crate::ports::{
-    BlockCache, BlockRange, BlockSource, InFlightGuard, LogQuery, LogTarget, Telemetry,
-};
+use crate::ports::{BlockRange, InFlightGuard, LogQuery, LogTarget};
 use crate::{BlockNumber, Chain, DecodedResult, Selector, SourceLog, Target};
 
-/// One block's prepared results together with the monitor indices that cover
-/// it and the resolved monitor Arcs needed for the commit.
 pub(super) struct PreparedBlock {
-    /// Block number being committed.
     pub(super) block_number: BlockNumber,
-    /// Indices of monitors in [`MonitorIndex`] whose cursors must advance to
-    /// `block_number`.
     pub(super) monitor_indices: Vec<usize>,
-    /// Resolved monitor Arcs for [`crate::ports::BlockCommit`].
     pub(super) monitors: Vec<Arc<Monitor>>,
-    /// Decoded calls and events for this block.
     pub(super) results: Vec<DecodedResult>,
 }
 
-/// One block's prepared call results (events are attached later by
-/// [`finish_prepared`]).
 pub(super) struct PreparedCalls {
-    plan: scheduler::BlockPlan,
+    plan: BlockPlan,
     results: Vec<DecodedResult>,
 }
 
-/// Groups contiguous block plans into windows of at most `max_blocks` blocks.
-///
-/// A window is a maximal run of plans whose block numbers are consecutive and
-/// whose length does not exceed `max_blocks`. Event-log fetching uses one
-/// ranged `eth_getLogs` request per window.
-pub(super) fn plan_windows(
-    plans: Vec<scheduler::BlockPlan>,
-    max_blocks: NonZeroU64,
-) -> Vec<Vec<scheduler::BlockPlan>> {
+pub(super) fn plan_windows(plans: Vec<BlockPlan>, max_blocks: NonZeroU64) -> Vec<Vec<BlockPlan>> {
     let max_blocks = usize::try_from(max_blocks.get()).unwrap_or(usize::MAX);
-    let mut windows = Vec::<Vec<scheduler::BlockPlan>>::new();
+    let mut windows = Vec::<Vec<BlockPlan>>::new();
     for plan in plans {
-        let append = windows.last().is_some_and(|window| {
-            window.len() < max_blocks
-                && window.last().and_then(|last| last.block_number.checked_add(1))
-                    == Some(plan.block_number)
-        });
-        if append {
-            windows.last_mut().expect("window exists").push(plan);
+        if let Some(window) = windows.last_mut()
+            && window.len() < max_blocks
+            && window.last().and_then(|last| last.block_number.checked_add(1))
+                == Some(plan.block_number)
+        {
+            window.push(plan);
         } else {
             windows.push(vec![plan]);
         }
@@ -75,10 +41,8 @@ pub(super) fn plan_windows(
     windows
 }
 
-/// Builds an exact-target [`LogQuery`] for one window, or `None` if no monitor
-/// in the window targets events.
 pub(super) fn log_query(
-    plans: &[scheduler::BlockPlan],
+    plans: &[BlockPlan],
     monitors: &MonitorIndex,
 ) -> anyhow::Result<Option<LogQuery>> {
     let Some((first, last)) = plans.first().zip(plans.last()) else { return Ok(None) };
@@ -101,19 +65,13 @@ pub(super) fn log_query(
     Ok(Some(LogQuery::new(range, targets.into_iter().collect())))
 }
 
-/// Fetches one block, identifies call candidates, fetches their execution
-/// outcomes, and decodes the matching calls.
-///
-/// Returns an empty `results` vector if no monitor in `plan.monitor_indices`
-/// targets a call (the block fetch is skipped in that case).
 pub(super) async fn prepare_calls(
     chain: Chain,
-    plan: scheduler::BlockPlan,
-    monitor_index: Arc<MonitorIndex>,
-    source: &dyn BlockSource,
-    cache: &dyn BlockCache,
-    telemetry: &dyn Telemetry,
+    plan: BlockPlan,
+    monitor_index: &MonitorIndex,
+    context: PollContext<'_>,
 ) -> anyhow::Result<PreparedCalls> {
+    let PollContext { source, cache, telemetry, .. } = context;
     let _in_flight = InFlightGuard::new(telemetry, chain.id, "block");
     let has_calls = plan.monitor_indices.iter().any(|index| {
         monitor_index
@@ -123,17 +81,14 @@ pub(super) async fn prepare_calls(
     if !has_calls {
         return Ok(PreparedCalls { plan, results: Vec::new() });
     }
-    let block = match cache.get(chain, plan.block_number) {
-        Some(block) => {
-            telemetry.record_cache(chain.id, true);
-            block
-        }
-        None => {
-            telemetry.record_cache(chain.id, false);
-            let block = Arc::new(source.fetch_block(plan.block_number).await?);
-            cache.put(chain, block.clone());
-            block
-        }
+    let block = if let Some(block) = cache.get(chain, plan.block_number) {
+        telemetry.record_cache(chain.id, true);
+        block
+    } else {
+        telemetry.record_cache(chain.id, false);
+        let block = Arc::new(source.fetch_block(plan.block_number).await?);
+        cache.put(chain, block.clone());
+        block
     };
     let candidates = block
         .transactions
@@ -153,50 +108,27 @@ pub(super) async fn prepare_calls(
     } else {
         source.fetch_execution_outcomes(plan.block_number, &hashes).await?
     };
-    let results = indexer::decode_calls(
-        &block,
-        monitor_index.as_ref(),
-        &plan.monitor_indices,
-        &candidates,
-        outcomes,
-    )?
-    .into_iter()
-    .map(DecodedResult::Call)
-    .collect();
+    let results =
+        indexer::decode_calls(&block, monitor_index, &plan.monitor_indices, &candidates, outcomes)?
+            .into_iter()
+            .map(DecodedResult::Call)
+            .collect();
     Ok(PreparedCalls { plan, results })
 }
 
-/// Concurrently prepares calls for every block in a window while fetching the
-/// window's logs in one ranged request.
-///
-/// Returns one [`PreparedBlock`] per plan, in input order. Each prepared block
-/// has its decoded events attached via [`finish_prepared`].
 pub(super) async fn prepare_event_window(
     config: &WorkerConfig,
     context: PollContext<'_>,
     plans: Vec<BlockPlan>,
     query: LogQuery,
-    monitor_index: Arc<MonitorIndex>,
+    monitor_index: &MonitorIndex,
 ) -> anyhow::Result<Vec<anyhow::Result<PreparedBlock>>> {
     let calls = async {
+        let mut calls = Vec::with_capacity(plans.len());
         let mut prepared = pipeline::ordered(
-            plans.iter().cloned().map(|plan| {
-                let monitor_index = monitor_index.clone();
-                async move {
-                    prepare_calls(
-                        config.chain,
-                        plan,
-                        monitor_index,
-                        context.source,
-                        context.cache,
-                        context.telemetry,
-                    )
-                    .await
-                }
-            }),
+            plans.into_iter().map(|plan| prepare_calls(config.chain, plan, monitor_index, context)),
             config.block_concurrency.get(),
         );
-        let mut calls = Vec::with_capacity(plans.len());
         while let Some(prepared) = prepared.next().await {
             calls.push(prepared);
         }
@@ -223,17 +155,11 @@ pub(super) async fn prepare_event_window(
         .map(|prepared| {
             let prepared = prepared?;
             let block_number = prepared.plan.block_number;
-            finish_prepared(
-                prepared,
-                monitor_index.as_ref(),
-                logs.remove(&block_number).unwrap_or_default(),
-            )
+            finish_prepared(prepared, monitor_index, logs.remove(&block_number).unwrap_or_default())
         })
         .collect::<Vec<anyhow::Result<_>>>())
 }
 
-/// Attaches decoded events to a prepared-calls block and resolves the monitor
-/// Arcs needed for the commit.
 pub(super) fn finish_prepared(
     mut prepared: PreparedCalls,
     monitor_index: &MonitorIndex,

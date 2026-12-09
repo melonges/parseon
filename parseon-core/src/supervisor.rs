@@ -1,16 +1,5 @@
-//! The per-chain worker supervisor.
-//!
-//! The supervisor owns the runtime worker set. At startup it applies the
-//! persisted chain registry; afterwards the shared [`SupervisorHandle`]
-//! applies registry changes without a restart: chain creation and
-//! enable/disable start and stop workers, RPC URL changes rotate the worker's
-//! endpoint in place (restarting the worker only when the source cannot
-//! rotate), and deletion retires the worker and its status. Disabled chains
-//! get a [`ChainStatus::disabled`] record but no worker. The supervisor runs
-//! until its cancellation token fires, then cancels every worker and awaits
-//! them all before returning.
-
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,18 +15,11 @@ use super::status::{ChainStatus, RuntimeStatus};
 use super::worker::{self, WorkerConfig, WorkerDependencies};
 use super::{BlockNumber, ChainId, Url};
 
-/// Supervisor configuration: indexing batch and concurrency limits plus the
-/// poll interval.
 #[derive(Debug, Clone, Copy)]
 pub struct SupervisorConfig {
-    /// Maximum number of blocks processed per monitor per poll.
     pub batch_size: NonZeroU64,
-    /// Delay between polls.
     pub poll_interval: Duration,
-    /// Maximum number of blocks prepared concurrently within one poll, per
-    /// worker.
     pub block_concurrency: NonZeroUsize,
-    /// Process-wide limit on concurrent storage commits across all workers.
     pub storage_write_concurrency: NonZeroUsize,
 }
 
@@ -77,10 +59,6 @@ struct ControlPlane {
     workers: HashMap<ChainId, WorkerRuntime>,
 }
 
-/// Shared supervisor state: dependencies cloned into each worker plus the
-/// live worker set. The control mutex serializes every runtime operation, and
-/// the mutation mutex lets chain services keep persistence and runtime changes
-/// in one ordered critical section.
 struct SupervisorShared {
     config: SupervisorConfig,
     storage: Arc<dyn Storage>,
@@ -94,11 +72,6 @@ struct SupervisorShared {
     control: Mutex<ControlPlane>,
 }
 
-/// Cloneable control handle over the live worker set.
-///
-/// Application services use this to apply chain registry changes while the
-/// process runs. All methods are idempotent: applying an already-matching
-/// registration and retiring an absent chain are no-ops.
 #[derive(Clone)]
 pub struct SupervisorHandle {
     shared: Arc<SupervisorShared>,
@@ -123,16 +96,10 @@ impl SupervisorHandle {
         }
     }
 
-    /// Acquires the registry-mutation guard shared by startup reconciliation
-    /// and every chain service instance.
     pub(crate) async fn lock_mutations(&self) -> MutexGuard<'_, ()> {
         self.shared.mutations.lock().await
     }
 
-    /// Reconciles the runtime with `registered`: starts the worker for an
-    /// enabled chain that has none, rotates the RPC URL of a running worker
-    /// whose URL changed (restarting it when the source cannot rotate in
-    /// place), and stops the worker of a disabled chain.
     pub async fn apply(&self, registered: RegisteredChain) {
         let mut control = self.shared.control.lock().await;
         if control.closed {
@@ -140,9 +107,9 @@ impl SupervisorHandle {
         }
         let workers = &mut control.workers;
         let chain_id = registered.chain.id;
-        match (registered.enabled, workers.contains_key(&chain_id)) {
-            (true, true) => {
-                let runtime = workers.get_mut(&chain_id).expect("worker is running");
+        match (registered.enabled, workers.entry(chain_id)) {
+            (true, Entry::Occupied(mut entry)) => {
+                let runtime = entry.get_mut();
                 if runtime.rpc_url == registered.rpc_url {
                     return;
                 }
@@ -157,27 +124,21 @@ impl SupervisorHandle {
                             error = %error,
                             "in-place RPC rotation failed; restarting worker"
                         );
-                        let runtime = workers.remove(&chain_id).expect("worker is running");
-                        stop_worker(runtime).await;
+                        stop_worker(entry.remove()).await;
                         self.start_worker(workers, registered).await;
                     }
                 }
             }
-            (true, false) => self.start_worker(workers, registered).await,
-            (false, true) => {
-                let runtime = workers.remove(&chain_id).expect("worker is running");
-                stop_worker(runtime).await;
-                self.shared.statuses.replace(ChainStatus::disabled(chain_id));
-            }
-            (false, false) => {
+            (true, Entry::Vacant(_)) => self.start_worker(workers, registered).await,
+            (false, entry) => {
+                if let Entry::Occupied(entry) = entry {
+                    stop_worker(entry.remove()).await;
+                }
                 self.shared.statuses.replace(ChainStatus::disabled(chain_id));
             }
         }
     }
 
-    /// Stops the chain's worker (if any) and removes its status. Chain
-    /// deletion calls this before removing persisted data so no commit can
-    /// race the delete.
     pub async fn retire(&self, chain_id: ChainId) {
         let mut control = self.shared.control.lock().await;
         if let Some(runtime) = control.workers.remove(&chain_id) {
@@ -186,8 +147,6 @@ impl SupervisorHandle {
         self.shared.statuses.remove(chain_id);
     }
 
-    /// Closes the control plane, then cancels and awaits every worker.
-    /// Registrations applied after closure cannot spawn replacement tasks.
     pub async fn shutdown(&self) {
         let workers = {
             let mut control = self.shared.control.lock().await;
@@ -258,32 +217,22 @@ impl SupervisorHandle {
     }
 }
 
-/// The supervisor: applies the startup chain registry snapshot, then parks
-/// until cancellation and shuts every worker down. Clone its
-/// [`SupervisorHandle`] before running to apply registry changes live.
 pub struct Supervisor {
     chains: Vec<RegisteredChain>,
     handle: SupervisorHandle,
 }
 
-/// Wiring bundle for [`Supervisor::new`]: all shared dependencies the
-/// supervisor clones into each worker.
 pub struct SupervisorDependencies {
-    /// Composite storage adapter.
     pub storage: Arc<dyn Storage>,
-    /// Optional post-commit sink.
     pub sink: Arc<dyn Sink>,
-    /// Block source factory used to validate endpoints and connect workers.
     pub source_factory: Arc<dyn BlockSourceFactory>,
-    /// Per-worker block cache factory.
     pub cache_factory: Arc<dyn BlockCacheFactory>,
-    /// Runtime status registry, shared with the HTTP `/status` handler.
     pub statuses: RuntimeStatus,
-    /// Telemetry collector.
     pub telemetry: Arc<dyn Telemetry>,
 }
 
 impl Supervisor {
+    #[must_use]
     pub fn new(
         config: SupervisorConfig,
         chains: Vec<RegisteredChain>,
@@ -292,22 +241,18 @@ impl Supervisor {
         Self { chains, handle: SupervisorHandle::new(config, dependencies) }
     }
 
-    /// Returns the control handle that applies chain registry changes to the
-    /// live worker set.
+    #[must_use]
     pub fn handle(&self) -> SupervisorHandle {
         self.handle.clone()
     }
 
-    /// Applies the captured startup registry before the control handle is
-    /// exposed to request-serving code. Chain mutations share the same guard,
-    /// so a caller that already owns a handle waits for this snapshot to finish.
     pub async fn reconcile(&mut self, cancel: &CancellationToken) {
         let _mutation = self.handle.lock_mutations().await;
         for registered in std::mem::take(&mut self.chains) {
             tokio::select! {
                 biased;
-                _ = cancel.cancelled() => break,
-                _ = self.handle.apply(registered) => {}
+                () = cancel.cancelled() => break,
+                () = self.handle.apply(registered) => {}
             }
         }
     }
@@ -496,7 +441,6 @@ mod tests {
         assert_eq!(running_worker_count(&handle).await, 0);
         assert!(context.statuses.snapshot().is_empty());
 
-        // Retiring an absent chain is a no-op.
         handle.retire(1).await;
         assert!(context.statuses.snapshot().is_empty());
     }
@@ -531,7 +475,7 @@ mod tests {
     async fn run_applies_startup_chains_and_shuts_down_workers() {
         let context = TestContext::new();
         let supervisor = Supervisor::new(
-            context.config(),
+            TestContext::config(),
             vec![
                 registered(1, "http://localhost:8545", true),
                 registered(2, "http://localhost:8545", false),
