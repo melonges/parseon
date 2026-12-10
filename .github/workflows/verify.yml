@@ -1,0 +1,97 @@
+name: Verify Parseon
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        storage: [postgres, mongodb]
+        webhook: [false, true]
+    env:
+      FEATURES: ${{ matrix.storage }}-storage${{ matrix.webhook && ',webhook-sink' || '' }}
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable && rustup component add clippy rustfmt
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked -q --workspace --all-targets --no-default-features --features "$FEATURES" -- -D warnings
+      - run: cargo test --locked -q --workspace --no-default-features --features "$FEATURES"
+      - if: matrix.webhook == false
+        run: python3 -B benchmarks/replay/fencing.py --storage ${{ matrix.storage }}
+      - run: cargo build --locked -q --release -p parseon-server --no-default-features --features "$FEATURES"
+      - if: matrix.webhook == false
+        uses: actions/upload-artifact@v4
+        with:
+          name: parseon-${{ matrix.storage }}
+          path: target/release/parseon
+          retention-days: 1
+      - run: python3 -B benchmarks/replay/run.py --storage ${{ matrix.storage }} --heights 200 --stride 10 --poll-ms 100 ${{ matrix.webhook && '--webhook --test-redrive --restore' || '' }}
+      - run: python3 -B benchmarks/replay/manifest.py --storage ${{ matrix.storage }} --binary target/release/parseon ${{ matrix.webhook && '--webhook' || '' }}
+      - run: python3 -B benchmarks/replay/publication.py --storage ${{ matrix.storage }} --binary target/release/parseon ${{ matrix.webhook && '--webhook' || '' }}
+      - run: python3 -B benchmarks/replay/abi_replay.py --storage ${{ matrix.storage }} --binary target/release/parseon
+      - if: matrix.webhook
+        run: python3 -B benchmarks/replay/delivery_crash.py --storage ${{ matrix.storage }} --binary target/release/parseon
+      - if: matrix.webhook
+        run: python3 -B benchmarks/replay/retention.py --storage ${{ matrix.storage }} --binary target/release/parseon
+      - if: matrix.webhook == false
+        run: python3 -B benchmarks/replay/startup.py --storage ${{ matrix.storage }} --binary target/release/parseon
+      - if: matrix.webhook == false
+        run: python3 -B benchmarks/replay/commit_ack.py --storage ${{ matrix.storage }} --binary target/release/parseon
+      - if: matrix.webhook == false
+        run: python3 -B benchmarks/replay/failover.py --storage ${{ matrix.storage }} --binary target/release/parseon
+
+  upgrade:
+    runs-on: ubuntu-24.04
+    needs: verify
+    env:
+      BASELINE_COMMIT: 51ec4889644d1aaaa45ce48011ec22c989d29170
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore v0.8.0 baseline binaries
+        uses: actions/cache@v4
+        id: baseline
+        with:
+          path: baseline-bin
+          key: parseon-upgrade-ubuntu-24.04-${{ runner.arch }}-${{ env.BASELINE_COMMIT }}
+      - if: steps.baseline.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BASELINE_COMMIT }}
+          path: baseline-src
+          persist-credentials: false
+      - name: Build both adapters from v0.8.0
+        if: steps.baseline.outputs.cache-hit != 'true'
+        run: |
+          rustup update stable
+          mkdir -p baseline-bin
+          for adapter in postgres mongodb; do
+            cargo +stable build -q --locked --manifest-path baseline-src/Cargo.toml -p parseon-server --no-default-features --features "${adapter}-storage"
+            install -m 755 baseline-src/target/debug/parseon "baseline-bin/$adapter"
+          done
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: parseon-*
+          path: current-bin
+      - name: Upgrade populated databases and compare recovered canonical identities
+        run: |
+          for adapter in postgres mongodb; do
+            binary="current-bin/parseon-$adapter/parseon"
+            chmod +x "$binary"
+            python3 -B benchmarks/replay/upgrade.py --storage "$adapter" --old-binary "baseline-bin/$adapter" --binary "$binary" > "upgrade-$adapter.json"
+            jq -S '[.revisions | to_entries[] | {kind: .key, rows: .value.rows, original_export: .value.export_digest, comparison: .value.comparison_digest}]' "upgrade-$adapter.json" > "digest-$adapter.json"
+          done
+          diff -u digest-postgres.json digest-mongodb.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: upgrade-parity
+          path: upgrade-*.json
