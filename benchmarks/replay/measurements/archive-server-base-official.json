@@ -1,0 +1,34 @@
+{
+  "chain_id": 8453,
+  "endpoint": "https://mainnet.base.org",
+  "timestamp": "2026-12-10T12:08:04.749017+00:00",
+  "chain_registration_http_status": 200,
+  "first": 68333898,
+  "last": 68333899,
+  "worker": {
+    "last_successful_commit_at": null,
+    "commit_age_seconds": null,
+    "lag_blocks": 2,
+    "blocked_ranges": [
+      {
+        "from_block": 68333898,
+        "to_block": 68333899
+      }
+    ],
+    "chain_id": 8453,
+    "enabled": true,
+    "worker_state": "degraded",
+    "finalized_head": 68566158,
+    "last_successful_poll_at": "2026-12-10T12:08:04.659028704Z",
+    "last_error": "block source request failed"
+  },
+  "cursor": null,
+  "rpc_operations": [
+    "parseon_rpc_operations_total{chain_id=\"8453\",operation=\"finalized_head\",outcome=\"success\",strategy=\"single\"} 298",
+    "parseon_rpc_operations_total{chain_id=\"8453\",operation=\"chain_id\",outcome=\"success\",strategy=\"single\"} 2",
+    "parseon_rpc_operations_total{chain_id=\"8453\",operation=\"logs\",outcome=\"error\",strategy=\"range\"} 10",
+    "parseon_rpc_operations_total{chain_id=\"8453\",operation=\"header\",outcome=\"success\",strategy=\"single\"} 4"
+  ],
+  "trial_timeout_seconds": 180,
+  "outcome": "registered; historical range did not complete before timeout"
+}

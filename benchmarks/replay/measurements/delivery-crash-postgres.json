@@ -1,0 +1,1 @@
+{"attempted_sequences": [1, 1, 2, 3, 4], "binary_sha256": "0d71cf87084fbfc5310c095c3c266a96c991664e9b6624689e683b10b99aa511", "durable_receiver_effects": 4, "final_pending": 0, "pending_at_crash": 4, "receiver_status_before_crash": 204, "restart_to_drain_seconds": 45.434, "storage": "postgres"}

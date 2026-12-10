@@ -1,0 +1,1 @@
+{"broad_exceptions": 1, "digest": "9c54aaa2c599e1324a8a102aefdbba26583c8ba75eae6a2d5822ac1f8151e4c0", "erc1155_rows": 1, "filtered_calls": 1, "filtered_events": 3, "indexed_composites": 1, "rejection_digest": "0xddfa91adf2973e8ef031c478c98580f0a8e927d64dede346b410f5e6110c9981", "router_calls": 1, "scoped_transfers": 6, "storage": "mongodb"}

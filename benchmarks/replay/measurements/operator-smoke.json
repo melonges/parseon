@@ -1,0 +1,44 @@
+{
+  "workload": "automated operator fixture smoke test",
+  "independent_teams": 0,
+  "samples": [
+    {
+      "storage": "postgres",
+      "binary_sha256": "b269c7a2467e3c6ea33f18318bfc2ae6ac51758582a5e8b5a7871d6be2f69acb",
+      "original_rows": 32,
+      "revised_rows": 16,
+      "frozen_original_rows": 32,
+      "pinned_page_sizes": [
+        8,
+        8
+      ],
+      "receiver": {
+        "duplicate_attempts": 0,
+        "historical_effects": 32,
+        "last_live_height": 66,
+        "live_effects": 3,
+        "longest_live_delivery_gap_seconds": 1.075,
+        "rejected_attempts": 1
+      }
+    },
+    {
+      "storage": "mongodb",
+      "binary_sha256": "7747f9cf00661ef1e30dc807909ecd41745a9bc78a557ecc22f582fa7985a400",
+      "original_rows": 32,
+      "revised_rows": 16,
+      "frozen_original_rows": 32,
+      "pinned_page_sizes": [
+        8,
+        8
+      ],
+      "receiver": {
+        "duplicate_attempts": 0,
+        "historical_effects": 32,
+        "last_live_height": 66,
+        "live_effects": 3,
+        "longest_live_delivery_gap_seconds": 1.095,
+        "rejected_attempts": 1
+      }
+    }
+  ]
+}

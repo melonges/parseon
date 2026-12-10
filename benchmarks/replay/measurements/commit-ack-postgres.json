@@ -1,0 +1,1 @@
+{"binary_sha256": "2280c1bebb6af249f3dee2ab3a453eeb5cc0bd3f6652d2abc5a80965c91c7452", "contiguous_heights": 4, "dropped_successful_commit_replies": 1, "first_commit_id": "0xff038389643238857a75017e8a2000ffb731fa5c0cb0083e68f1685f84b1b2ec", "reconciliation": "coverage_lookup", "storage": "postgres", "unique_rows": 4}

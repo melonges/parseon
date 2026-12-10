@@ -1,0 +1,20 @@
+{
+  "chain_id": 8453,
+  "endpoint": "https://base-rpc.publicnode.com",
+  "timestamp": "2026-12-09T23:57:18.335522+00:00",
+  "method": "eth_getBlockByNumber",
+  "params": [
+    "0x0",
+    false
+  ],
+  "rpc_http_status": 403,
+  "rpc_error": {
+    "code": -32602,
+    "message": "Archive requests require a personal token. Get one at: https://www.allnodes.com/publicnode"
+  },
+  "chain_registration_http_status": 400,
+  "chain_registration_error": {
+    "code": "invalid_request",
+    "error": "RPC endpoint did not supply the required genesis and finalized headers"
+  }
+}

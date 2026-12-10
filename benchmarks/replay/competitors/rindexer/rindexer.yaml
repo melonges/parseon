@@ -1,0 +1,21 @@
+name: Replay
+description: Finalized ERC-20 transfer comparison
+repository: https://github.com/joshstevens19/rindexer
+project_type: no-code
+networks:
+  - name: replay
+    chain_id: 31337
+    rpc: ${REPLAY_RPC}
+storage:
+  postgres:
+    enabled: true
+contracts:
+  - name: Token
+    details:
+      - network: replay
+        address: "0x1111111111111111111111111111111111111111"
+        start_block: "1"
+        end_block: "5000"
+    abi: ./Transfer.json
+    include_events:
+      - Transfer

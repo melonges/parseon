@@ -1,0 +1,1 @@
+{"binary_sha256": "e70a24f93c6605453672427dd20ec436938967b36a2333c588febe56d91389bf", "contiguous_heights": 4, "dropped_successful_commit_replies": 1, "first_commit_id": "0xff038389643238857a75017e8a2000ffb731fa5c0cb0083e68f1685f84b1b2ec", "reconciliation": "retry_same_transaction", "storage": "mongodb", "unique_rows": 4}

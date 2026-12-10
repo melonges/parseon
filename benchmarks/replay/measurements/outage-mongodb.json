@@ -1,0 +1,1 @@
+{"binary_sha256": "d4e67160f52ca3e01bdf1fe065afe3ed8972859535e6f5a48f9d009e4c1b74cb", "committed_at_recovery": 17999, "drain_seconds": 547.017, "duplicate_attempts": 1, "durable_drain_upper_bound_seconds": 551.435, "final_pending": 0, "outage_seconds": 1800, "storage": "mongodb", "unique_deliveries": 23470}

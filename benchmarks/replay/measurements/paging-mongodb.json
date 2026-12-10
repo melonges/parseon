@@ -1,0 +1,1 @@
+{"binary_sha256": "49ed5eb60c1928f55c0ff6eeca092d0218cb1b1a44812fcf026687a347a5bc4c", "digest": "dcdde69de834a8eabf9ff4e75498afaa9e775c8bfa3fd1d45dd66b547923bb6a", "max_ms": 12.165, "p50_ms": 3.786, "p95_deep_page_ms": 5.143, "pages": 5000, "rows": 1000000, "storage": "mongodb"}

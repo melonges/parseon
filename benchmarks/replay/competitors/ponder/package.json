@@ -1,0 +1,11 @@
+{
+  "name": "parseon-comparison-ponder",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "ponder": "0.16.10",
+    "viem": "2.45.0",
+    "hono": "4.12.0",
+    "typescript": "5.9.3"
+  }
+}

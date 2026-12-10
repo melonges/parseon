@@ -1,0 +1,98 @@
+{
+  "workspace_base": "46edebd9dcc8b5faa93a5f22d137a5fed6eeda5e",
+  "toolchain": "rustc 1.96.0 (ac68faa20 2026-05-25)",
+  "local_run": "2026-12-10",
+  "workflow_lint": "actionlint v1.7.7",
+  "profiles": [
+    {
+      "features": "postgres-storage",
+      "binary_sha256": "2280c1bebb6af249f3dee2ab3a453eeb5cc0bd3f6652d2abc5a80965c91c7452",
+      "workspace_tests_passed": 140,
+      "default_ignored_tests": 3,
+      "checks": [
+        "fmt",
+        "clippy",
+        "release_build",
+        "http_replay",
+        "manifest",
+        "revision_publication",
+        "abi_and_dispositions",
+        "database_commit_ack_loss",
+        "two_chain_startup",
+        "standby_failover",
+        "v0.8.0_upgrade"
+      ],
+      "replay_heights": 200,
+      "replay_results": 20,
+      "replay_digest": "0a7abd2e47428466b333a3440275636ba4f641f9483ca5205ea8f0309981fad4"
+    },
+    {
+      "features": "postgres-storage,webhook-sink",
+      "binary_sha256": "0d71cf87084fbfc5310c095c3c266a96c991664e9b6624689e683b10b99aa511",
+      "workspace_tests_passed": 140,
+      "default_ignored_tests": 3,
+      "checks": [
+        "fmt",
+        "clippy",
+        "release_build",
+        "http_replay",
+        "manifest",
+        "revision_publication",
+        "abi_and_dispositions",
+        "restore_redrive",
+        "sender_crash",
+        "small_and_oversized_retention",
+        "30_minute_receiver_outage"
+      ],
+      "replay_heights": 200,
+      "replay_results": 20,
+      "replay_digest": "0a7abd2e47428466b333a3440275636ba4f641f9483ca5205ea8f0309981fad4",
+      "outage_evidence": "outage-postgres.json"
+    },
+    {
+      "features": "mongodb-storage",
+      "binary_sha256": "e70a24f93c6605453672427dd20ec436938967b36a2333c588febe56d91389bf",
+      "workspace_tests_passed": 140,
+      "default_ignored_tests": 3,
+      "checks": [
+        "fmt",
+        "clippy",
+        "release_build",
+        "http_replay",
+        "manifest",
+        "revision_publication",
+        "abi_and_dispositions",
+        "database_commit_ack_loss",
+        "two_chain_startup",
+        "standby_failover",
+        "v0.8.0_upgrade"
+      ],
+      "replay_heights": 200,
+      "replay_results": 20,
+      "replay_digest": "0a7abd2e47428466b333a3440275636ba4f641f9483ca5205ea8f0309981fad4"
+    },
+    {
+      "features": "mongodb-storage,webhook-sink",
+      "binary_sha256": "d4e67160f52ca3e01bdf1fe065afe3ed8972859535e6f5a48f9d009e4c1b74cb",
+      "workspace_tests_passed": 140,
+      "default_ignored_tests": 3,
+      "checks": [
+        "fmt",
+        "clippy",
+        "release_build",
+        "http_replay",
+        "manifest",
+        "revision_publication",
+        "abi_and_dispositions",
+        "restore_redrive",
+        "sender_crash",
+        "small_and_oversized_retention",
+        "30_minute_receiver_outage"
+      ],
+      "replay_heights": 200,
+      "replay_results": 20,
+      "replay_digest": "0a7abd2e47428466b333a3440275636ba4f641f9483ca5205ea8f0309981fad4",
+      "outage_evidence": "outage-mongodb.json"
+    }
+  ]
+}

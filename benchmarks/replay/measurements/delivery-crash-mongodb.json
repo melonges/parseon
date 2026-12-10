@@ -1,0 +1,1 @@
+{"attempted_sequences": [1, 1, 2, 3, 4], "binary_sha256": "d4e67160f52ca3e01bdf1fe065afe3ed8972859535e6f5a48f9d009e4c1b74cb", "durable_receiver_effects": 4, "final_pending": 0, "pending_at_crash": 4, "receiver_status_before_crash": 204, "restart_to_drain_seconds": 45.334, "storage": "mongodb"}

@@ -1,0 +1,36 @@
+{
+  "generator": "cast Version: 1.5.1-stable",
+  "transfer_batch": {
+    "topic": "0x4a39dc06d4c0dbc64b70af90fd698a233a518aa5d07e595d983b8c0526c8f7fb",
+    "data": "0x000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000a00000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000020000000000000000000000000000000000000000000000000000000000000002ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff0000000000000000000000000000000000000000000000000000000000000007"
+  },
+  "router": {
+    "input": "0x35c2f1110000000000000000000000003333333333333333333333333333333333333333ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff0000000000000000000000000000000000000000000000000000000000000007",
+    "abi": {
+      "type": "function",
+      "name": "route",
+      "stateMutability": "nonpayable",
+      "inputs": [
+        {
+          "name": "args",
+          "type": "tuple",
+          "components": [
+            {
+              "name": "recipient",
+              "type": "address"
+            },
+            {
+              "name": "amounts",
+              "type": "uint256[2]"
+            }
+          ]
+        }
+      ],
+      "outputs": []
+    }
+  },
+  "composite": {
+    "topic": "0xdb7e29addc4e19d73ff51750bd4e4c9684b7b390f5aca68dc13adf29c4066f6f",
+    "keys_hash": "0xe90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e0"
+  }
+}

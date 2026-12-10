@@ -1,0 +1,1 @@
+{"binary_sha256": "d4e67160f52ca3e01bdf1fe065afe3ed8972859535e6f5a48f9d009e4c1b74cb", "byte_limit_per_subscription": 1000, "cursor_at_retention": 2, "final_pending": 0, "healthy_deliveries": 12, "oversized_block_rows": 8, "oversized_coverage_spans": 0, "oversized_monitor_cursor": null, "pending_bytes_while_blocked": 942, "recovered_deliveries": 12, "storage": "mongodb"}

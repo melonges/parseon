@@ -1,0 +1,2 @@
+{"profile": "debug", "monitors": 10000, "heights_per_monitor": 100000, "distribution": "overlapping", "peak_rss_kib": 14452, "elapsed_ms": 23.461}
+{"profile": "debug", "monitors": 10000, "heights_per_monitor": 100000, "distribution": "disjoint", "peak_rss_kib": 14596, "elapsed_ms": 13.913}

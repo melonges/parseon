@@ -1,0 +1,1 @@
+{"binary_sha256": "0d71cf87084fbfc5310c095c3c266a96c991664e9b6624689e683b10b99aa511", "changed_definition_comparison": "0xf19d11fafe96abf5cbe8c98ff842195f17dcc8771b8fc1714e87aa5062f6107e", "final_cursor": 14, "ordered_deliveries": 14, "resumed_generations": [3, 6], "stable_monitor_id": 1, "storage": "postgres", "verified_publications": 2}

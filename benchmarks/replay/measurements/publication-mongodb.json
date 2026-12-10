@@ -1,0 +1,1 @@
+{"binary_sha256": "d4e67160f52ca3e01bdf1fe065afe3ed8972859535e6f5a48f9d009e4c1b74cb", "changed_definition_comparison": "0xf19d11fafe96abf5cbe8c98ff842195f17dcc8771b8fc1714e87aa5062f6107e", "final_cursor": 14, "ordered_deliveries": 14, "resumed_generations": [3, 6], "stable_monitor_id": 1, "storage": "mongodb", "verified_publications": 2}

@@ -1,0 +1,1 @@
+{"binary_sha256": "d8aa4006f860a0955ed5c7f0f63e015bb700ac404a7b5e7f705ebbbc5df31504", "digest": "dcdde69de834a8eabf9ff4e75498afaa9e775c8bfa3fd1d45dd66b547923bb6a", "max_ms": 182.363, "p50_ms": 3.775, "p95_deep_page_ms": 26.936, "pages": 5000, "rows": 1000000, "storage": "postgres"}

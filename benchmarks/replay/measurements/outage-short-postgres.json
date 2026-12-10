@@ -1,0 +1,1 @@
+{"binary_sha256": "0d71cf87084fbfc5310c095c3c266a96c991664e9b6624689e683b10b99aa511", "committed_at_recovery": 99, "drain_seconds": 29.346, "duplicate_attempts": 1, "durable_drain_seconds": 29.4, "final_pending": 0, "outage_seconds": 10, "storage": "postgres", "unique_deliveries": 393}
