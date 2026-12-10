@@ -142,31 +142,16 @@ Status: implemented in v0.8.0.
 - Include development Compose profiles for a MongoDB replica set and public-discovery eRPC gateway.
 - Keep the in-memory block cache unconditional.
 
-## v0.9 — Optional adapters II
+## Finalized backfill and delivery
 
-Continue expanding the adapter ecosystem.
+The [improvement plan](IMPROVEMENT_PLAN.md) defines the workloads and release gates. The [replay report](benchmarks/replay/README.md) records measured performance, raw operator-facing results and the conditions of each trial.
 
-- Add a Redis block cache adapter.
-- Add indexed-data adapters for services such as Etherscan, Blockscout, Alchemy, and Moralis, with room for providers such as QuickNode and GoldRush as demand proves useful.
-- Use address- and contract-oriented APIs for faster historical backfills, fallback reads, ABI discovery, and metadata enrichment while keeping direct JSON-RPC as the canonical chain and finality source.
-- Evaluate provider-specific ERC-20 and ERC-721 transfer APIs as optimized sources for transfer monitors; their indexed transfer results can avoid scanning unrelated blocks, transactions, receipts, and logs, reducing indexing latency and JSON-RPC traffic.
-- Add PostgreSQL `NOTIFY` for committed monitor-result notifications.
-- Add Kafka and ClickHouse sink adapters.
-- Consider a file sink adapter.
+- PostgreSQL and MongoDB publish contiguous, hash-anchored spans using fenced writer leases. A historical monitor can catch up while another follows finality.
+- Operators can plan and apply manifests, inspect coverage and decoder dispositions, query pinned results, publish a reviewed revision and redrive an ordered webhook. The verification matrix exercises both backends with and without delivery.
+- Ethereum and Base have an opt-in SQD event adapter. Registered RPC remains the finality authority. The support table records the historical ranges, replies and fallback behavior used in the public trials.
+- The next decision requires three independent operator trials and a multi-day soak on the chosen workload. Prioritize factory discovery or opt-in provisional indexing from that evidence. Provisional factory support requires rollback of child memberships. Trace targets and versioned projections depend on a demonstrated workload.
 
-## v0.10 — Rich API and management surface
-
-Prepare Parseon for a future frontend.
-
-- Add richer chain, monitor, worker, and result endpoints.
-- Add pause, resume, and reindex operations.
-- Add cursor-based pagination.
-- Add advanced result filtering.
-- Revisit call and event resource shapes.
-- Add event-metadata searches and decoded-parameter filters.
-- Revisit offset and cursor pagination design across both result kinds.
-- Keep OpenAPI first-class.
-- Consider GraphQL after the HTTP model stabilizes.
+Evaluate Redis when measured cross-worker reads justify it. Kafka and ClickHouse depend on the outbox contract. GraphQL depends on demand for versioned entities. Helm depends on a demonstrated fenced failover.
 
 ## v0.11 — Crate split evaluation
 
@@ -205,11 +190,6 @@ Make Parseon reliable to operate as infrastructure.
 - Backup and restore documentation.
 - Upgrade and migration guide.
 
-## Current priorities
+## Pilot and release evidence
 
-1. Optimize parallel indexing.
-2. Add Redis block caching and further optional adapters after the v0.8 boundaries settle.
-3. Build richer APIs for management and querying.
-4. Evolve the filter language only after the JSON AST is proven in production.
-5. Keep external gateways behind complete registered JSON-RPC URLs unless they require a distinct core source contract.
-6. Add provisional indexing and rollback only as a coherent v0.12 feature.
+Use the [replay harness](benchmarks/replay/README.md) for reproducible local comparisons. Capture reference workloads, independent operator outcomes and source costs before publishing comparative product claims.

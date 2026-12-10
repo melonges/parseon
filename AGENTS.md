@@ -11,7 +11,7 @@
 - Build `parseon-server` in release mode with the same four feature combinations; the binary is `target/release/parseon`.
 - `rtk cargo test -p parseon-mongodb compose_crud -- --ignored --nocapture` — optional MongoDB replica-set integration coverage after starting its Compose profile.
 - Agents may run all verification commands. Prefer Cargo's `-q` flag to suppress successful compilation progress while preserving diagnostics and test failures.
-- No CI exists; run format, lint, and test checks before handing off code changes.
+- The verification workflow runs format, lint, tests, release builds and database-backed replay. Run the same feature matrix before handing off changes.
 
 ## Rust source policy
 
@@ -58,9 +58,9 @@ with `docker compose logs -f postgres`. The Dockerfile remains available for
 building a standalone production image with `docker build -t parseon .`. Select
 other adapters with `--build-arg PARSEON_FEATURES=mongodb-storage,webhook-sink`.
 
-Default `HTTP_LISTEN=0.0.0.0:8080`. Override the listen address if the port is
-taken (e.g. `HTTP_LISTEN=0.0.0.0:8081`). Both storage drivers use pool defaults.
-MongoDB builds accept `STORAGE_DATABASE=parseon`; webhook builds require `WEBHOOK_URL`.
+Default `HTTP_LISTEN=127.0.0.1:8080`. Network binds require `ADMIN_TOKEN` and `RPC_ALLOWED_ORIGINS`. Override the listen address if the port is
+taken (e.g. `HTTP_LISTEN=127.0.0.1:8081`). Both storage drivers use pool defaults.
+MongoDB builds accept `STORAGE_DATABASE=parseon`; webhook builds require `WEBHOOK_URL` and `WEBHOOK_SECRET`.
 
 Swagger UI is served at `/swagger-ui/`; the generated OpenAPI document is at
 `/api-docs/openapi.json`.
@@ -128,7 +128,7 @@ parseon-server
 - `parseon-postgres`: SQLx repositories, dynamic result tables, migrations, and atomic block commits.
 - `parseon-mongodb`: transactional MongoDB repositories, shared results collection, BSON conversion, and indexes.
 - `parseon-memory-cache`: chain-aware LRU `BlockCache` and per-worker factory.
-- `parseon-webhook-sink`: optional post-commit, best-effort webhook delivery.
+- `parseon-webhook-sink`: signed at-least-once delivery from the transactional outbox.
 - `parseon-server`: grouped CLI/env configuration, Axum/OpenAPI, Prometheus telemetry, and dependency wiring.
 
 Core must not depend on the server or any adapter crate. HTTP handlers call core application services and serialize core-derived views; adapters implement core ports.
@@ -147,7 +147,7 @@ Core must not depend on the server or any adapter crate. HTTP handlers call core
 - **Monitors use a surrogate `BIGSERIAL id`** for REST endpoints (`/monitors/{id}`) and result-table names.
 - **Atomic block persistence**: decoded call/event rows and all covering monitor cursors commit in one selected-storage transaction.
 - **Selected storage**: exactly one of `postgres-storage` or `mongodb-storage` is compiled; PostgreSQL is the default.
-- **Post-commit sinks**: workers commit results and cursors before submitting non-empty batches; sink failure cannot rewind or fail committed indexing work.
+- **Transactional outbox**: webhook builds enqueue non-empty deliveries atomically with results and cursor hashes. Dispatchers use fenced leases and subscription sequences.
 
 ## Roadmap
 

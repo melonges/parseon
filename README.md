@@ -28,7 +28,7 @@ See the [roadmap](./roadmap.md) for planned milestones, the [terminology guide](
 
 ## Adapters
 
-Parseon supports compile-time PostgreSQL or MongoDB storage, direct JSON-RPC endpoints including full eRPC gateway routes, a configurable in-memory block cache, and an optional best-effort webhook sink.
+Parseon supports compile-time PostgreSQL or MongoDB storage, direct JSON-RPC endpoints including full eRPC gateway routes, a configurable in-memory block cache, and an optional transactional webhook outbox with signed, ordered retries.
 
 ```text
 parseon-server
@@ -43,6 +43,14 @@ parseon-server
 Start PostgreSQL with `docker compose up -d`, or start the MongoDB development replica set and eRPC gateway with `docker compose --profile mongodb --profile erpc up -d`. Configure the selected backend through `STORAGE_URL`, then register direct RPC or complete eRPC URLs through `POST /chains`.
 
 See [adapter configuration and guarantees](./docs/adapters.md) for feature builds, MongoDB requirements, eRPC smoke checks, the webhook JSON contract, and Compose profiles.
+
+## Operations
+
+The local quickstart listens on `127.0.0.1:8080`. Keep that address for unauthenticated development. To give other users access, configure the three management roles, RPC origins and a TLS reverse proxy. [Deployment guide](./docs/operations.md)
+
+Use the local operator trial to add a historical monitor while another follows finality, review a changed filter and recover a rejected delivery. The fixture supplies the RPC, receiver and disposable database. [Run the operator trial](./benchmarks/replay/OPERATOR_TRIAL.md)
+
+See the replay measurements for sparse history, query pagination, real-chain agreement, two-process failover and a pinned event-to-PostgreSQL comparison. [Reproduce the benchmarks](./benchmarks/replay/README.md)
 
 ## License
 

@@ -37,15 +37,65 @@ cargo test -p parseon-mongodb compose_crud -- --ignored --nocapture
 
 Use `STORAGE_URL=mongodb://localhost:27017/?replicaSet=rs0`. There is intentionally no PostgreSQL importer, dual-write mode, or cross-storage migration path.
 
+## Finalized spans and decode exceptions
+
+The worker reads enabled, incomplete monitors from storage and schedules contiguous intervals with the same monitor membership. Disjoint intervals nearest the finalized head run first. A successful event scan publishes its results and covered range together, including spans with zero matches. Calls still commit in height order. A historical gap holds the affected cursors. Productive catch-up continues immediately while backlog remains. The worker refreshes the finalized head at the configured poll interval and on endpoint rotation.
+
+With `BLOCK_CONCURRENCY` of two or more, one slot follows monitors within eight heights of finality while the remaining slots run historical fetches. Both use the same writer lease. At concurrency one, the worker plans live intervals first on each poll. `DEFAULT_BATCH_SIZE` bounds per-monitor work to 1,024 heights by default. `PREPARED_BYTES` defaults to 64 MiB per chain and bounds estimated queued log and decoded payloads. HTTP response buffers, loaded monitor definitions and database driver allocations also contribute to process RSS. Oversized log ranges split down to individual blocks. A single block exceeding its allocation leaves its cursor in place and reports an error. Transport buffers, ABI decoder scratch space, storage driver buffers and the separately bounded block cache use additional memory.
+
+Both storage adapters grant one writer lease per enabled chain. A new owner or an expired lease increments the writer epoch. Each commit verifies that epoch, monitor generation, enabled state and expected prior cursor before publishing. Pausing and resuming a monitor changes its generation. A missing commit acknowledgement can be reconciled using the deterministic commit ID stored with each updated cursor. MongoDB bounds transaction retries by elapsed time. Monitor responses include the generation and hash of the last published boundary. A legacy cursor retains a null hash until its next verified publication. Filtered RPC range coverage relies on the registered source returning complete logs for the full requested interval.
+
+Monitor creation accepts `decode_policy`. The default `strict` policy leaves the cursor before a matching call or event whose ABI values cannot be decoded. Other eligible monitors can publish the same block. With `"decode_policy": "quarantine"`, Parseon stores the original transaction input or event topics and data, transaction and block identity, decoder version, generation and failure reason in the cursor transaction. Each successfully decoded candidate rejected by the filter leaves a compact position, block hash and transaction hash in the same transaction. Read them in chain order with `GET /monitors/{id}/rejections?limit=50`. Pass `next` as `after` to continue within the same revision. A null log index identifies a call. Published coverage marks the ranges that tracked these dispositions. Rebuilds compare rejection counts and identity digests over the tracked suffix. Candidates outside an explicit indexed topic scope are excluded before decoding.
+
+`GET /monitors/{id}/exceptions?limit=50` returns the unresolved count and an ordered page of raw candidates. Pass the returned `next` position as `after` for the following page. Add `replay=true` to run the current decoder and filter on each candidate. The replay response reports the resulting values, filter decision or decoding error. Replay is a read operation. Historical result replacement requires a separately rebuilt monitor.
+
+## ABI input and decoded values
+
+The monitor and filter preview `signature` field accepts a human-readable function or event, a canonical function signature such as `claim()`, or the JSON text of one function or event fragment from a Solidity ABI. Anonymous events require additional matching semantics and are unsupported. For an overloaded name, select the fragment with the desired input types.
+
+Tuple components retain their positional order. Both tuples and arrays use JSON arrays, including nested values. Integers remain exact decimal strings. PostgreSQL stores composite values as JSONB. MongoDB stores their canonical arrays and documents. An indexed tuple or array carries only its topic hash and is represented as `{"topic_hash":"0x…"}`. Filter these indexed values with a 32-byte hexadecimal literal. Composite fields accept equality and inequality against a typed positional array.
+
+The decoder accepts ABI fragments up to 64 KiB, at most 16 nesting levels, at most 16,384 value nodes and up to 1 MiB of encoded data or expanded variable-length bytes per candidate. Array lengths and nested offsets are checked before allocating decoded values.
+
 ## JSON-RPC block source
+
+Registration pins the endpoint's genesis hash and the height and hash returned by its finalized tag. The chain API returns this anchor. Starting a worker and replacing an RPC URL require the endpoint to serve the same genesis and checkpoint and to have reached the checkpoint. A registration created before this migration has a null anchor. Verify the history on a trusted endpoint, then send its URL with `PATCH /chains/{chain_id}` to establish the checkpoint. Keep prior exports for history indexed before anchors were recorded. A detected finalized conflict disables the registration and saves the height, expected hash and observed hash in `last_conflict`. After restoring a matching source, send `PATCH /chains/{chain_id}` with `enabled: true` to revalidate and resume.
+
+A worker pins its RPC endpoint through publication. In-place rotation waits for that work to finish. Block-cache entries include chain, height, hash and parent hash. Each worker limits the cache to both `BLOCK_CACHE_SIZE` entries and `BLOCK_CACHE_BYTES` estimated bytes (64 MiB by default). Receipt validation checks the expected block number and hash on all three receipt paths. For log-bearing heights, the adapter checks each log's claimed block hash and transaction position against the block returned for that height. Call transaction positions come from the original full block, including positions occupied by contract creations.
+
+A successful filtered range response from the trusted endpoint attests scan coverage, including empty heights. A block hash identifies a branch. It cannot prove a filtered endpoint returned every matching log. For a completeness audit, independently obtain the full transaction list and receipts for a sample of pinned blocks and compare their logs with the indexed results.
 
 The Alloy adapter requests full transaction objects and rejects a block response when its number differs from the request or the endpoint returns hashes instead of full transactions. Call monitors request receipts only for transactions that match an indexed address and selector. Receipt outcomes must remain in the requested hash order; Parseon validates that invariant before decoding.
 
-For larger candidate sets, Parseon tries `eth_getBlockReceipts`, then JSON-RPC batches, then bounded individual receipt calls. An endpoint capability is cached as unsupported only when the RPC response identifies an incompatible method, parameters, or batch envelope. Authentication, transport, timeout, and rate-limit failures stop the poll without fanning out into more requests.
+A single call candidate uses a targeted receipt request. For multiple candidates the adapter estimates the cost of targeted requests and whole-block receipts from the candidate count, the full onchain transaction count (including creations), batch capacity and recent successful request times on that endpoint. On a cold endpoint it weights each physical round trip like one additional batch of receipts. It keeps an exponentially weighted elapsed cost per work unit for each strategy and occasionally samples the alternative on similarly sized workloads. Unsupported whole-block or batch methods fall back to targeted batches or bounded singles. Authentication, transport and throttling errors stop the poll. RPC rotation resets learned costs and capabilities.
 
-Event monitors use inclusive `eth_getLogs` ranges across each contiguous worker window. Address and topic pairs remain exact: Parseon groups compatible pairs into independent filters and executes those groups within `RPC_REQUEST_CONCURRENCY`. When a provider reports a range or result-size limit, the adapter bisects the range and retries each half. A limit on a single block is terminal because splitting cannot make that query smaller. Successful results are sorted by block and log index before core decoding.
+Event monitors use inclusive `eth_getLogs` ranges across each contiguous worker window. Address and topic pairs remain exact: Parseon groups compatible pairs into independent filters and executes those groups within `RPC_REQUEST_CONCURRENCY`. When a provider reports a range or result-size limit, the adapter bisects the range and retries each half. The adapter learns a width per endpoint and filter bucket from splits, duration and response size. Eight full-width responses of at most 64 KiB taking at most one second each permit a 25% increase, rounded up, to a ceiling of 65,536 heights. On a single height it partitions grouped targets, then falls back to validated block receipts when supported. It checks every transaction and log position before accepting fallback coverage. Successful results are sorted by block and log index before core decoding.
 
-`RPC_REQUEST_CONCURRENCY` applies to every physical request, including split log queries and receipt fallbacks. RPC transport details are omitted from runtime status and logs so registered write-only endpoint URLs and credentials are not exposed.
+`RPC_REQUEST_CONCURRENCY` applies to every physical request, including split log queries and receipt fallbacks. After chain identification, the metrics record HTTP requests, JSON-RPC batch elements, uncompressed JSON payload bytes in each direction and time spent waiting for permits or throttling. HTTP 429 responses and recognized RPC throttles delay subsequent requests with exponential backoff and jitter. An HTTP Retry-After header establishes a minimum delay. Set `RPC_CREDIT_COUNT_HEADER` to the HTTP response header your provider documents as whole credits consumed by that physical request. Omit it for endpoints without this contract. The name applies to registered RPC endpoints in this deployment. `parseon_rpc_provider_credits_total` sums valid charges, including charges on error responses, and `parseon_rpc_credit_reports_total` counts those reports. Missing, repeated or malformed reports contribute no sample. Both metrics are labeled by chain. Use a billing rate from your own provider contract to convert observed credits into currency. Remaining quota, cumulative account usage, retry delay and prices are different quantities. RPC transport details are omitted from runtime status and logs so registered write-only endpoint URLs and credentials are not exposed.
+
+Single-height worker scans pin `eth_getLogs` to the verified block hash. If the endpoint rejects this filter, Parseon reconciles the complete block receipt set against the same hash and transaction list. An identity change during that scan holds the cursor.
+
+Manifest plans include a `history_probe` for the first pending finalized height. Its eight-second sampling budget covers chain identity and anchor checks plus the target read. Event samples use hash-pinned RPC logs and compare the selected SQD dataset when applicable. Call samples verify the full block and one available transaction receipt. Blocks without call transactions yield `partial`. A timeout, unavailable history or explicit pruning reports no successful sample. Plans with no pending finalized height report `nothing_pending`. The sample supplies evidence for one height. Full coverage comes from committed ranges.
+
+## Proxy ABI activation
+
+A monitor definition can include an immutable `activation` window. Its `from` position is inclusive and its `until` position is exclusive. Each position has a `block_number`, the onchain `transaction_index`, and an optional block-global `log_index`. Omitting `log_index` selects the start of the transaction. Call monitors accept transaction boundaries. Event monitors also accept log boundaries within one transaction.
+
+For example, an upgrade in block 100, transaction 3, can change the indexed fields of an event beginning at log 12. Apply separate named manifests for the two ABI fragments using the matching boundaries below. Both monitors cover block 100. Their activation windows select the appropriate decoder before it processes each occurrence. A supplied activation height fills its corresponding omitted block bound. Explicit block bounds must match the activation heights.
+
+```json
+{"until": {"block_number": 100, "transaction_index": 3, "log_index": 12}}
+```
+
+```json
+{"from": {"block_number": 100, "transaction_index": 3, "log_index": 12}}
+```
+
+## SQD historical event source
+
+Set `SQD_ARCHIVE=true` to opt into SQD's Ethereum mainnet (1) and Base mainnet (8453) finalized event archives. This sends monitored addresses, event signatures, selected indexed topics and block ranges to the public SQD Portal. All other chains, calls, receipts and the most recent 128 finalized heights use registered RPC endpoints. The deployment's default is RPC-only.
+
+The adapter requests every header, including heights without matching logs. It checks height continuity, parent links, log positions and transaction identities. Each page ends at its last supplied header, allowing short pages to resume from the following height. The RPC endpoint must agree on each page's last header and on normalized logs across its trailing `SQD_OVERLAP_BLOCKS` heights (default 4). Unavailable, discontinuous, oversized or disagreeing responses cause a fresh RPC scan of the requested span before any publication. Each SQD page is capped at 1,024 heights and 8 MiB. The operator trusts SQD for completeness of accepted page interiors. [SQD Portal stream contract](https://docs.sqd.dev/en/portal/evm/api)
 
 ## eRPC gateway
 
@@ -80,38 +130,39 @@ curl http://localhost:4000/main/evm/8453 -H 'content-type: application/json' \
 
 Metrics are exposed by eRPC on port `4001`. Its cache shape follows the [official cache configuration model](https://docs.erpc.cloud/config/example).
 
-## Webhook sink
+## Reading finalized results
 
-Build with `webhook-sink` and set `WEBHOOK_URL`. `WEBHOOK_CONCURRENCY` limits in-flight attempts and defaults to `16`.
+`GET /monitors/{id}/results?limit=200` returns the chain and monitor IDs, the published watermark (height, hash, generation), results, and a nullable `next_cursor`. Pass the cursor with the same query parameters to continue. Pages sort by descending block and occurrence position. New publications can arrive between pages. A monitor generation change invalidates its tokens. Storage holds the signing key so a token works across restarts and replicas. Keep this key in database backups.
 
-Workers create a batch only when a committed block contains decoded results. Storage commits first; the adapter then starts one detached HTTP POST attempt. Any `2xx` response succeeds. There are no retries, redirects, authentication fields, delivery IDs, delivery timestamps, Prometheus metrics, or `/status` fields. Result array ordering is unspecified.
+Use `from_block` and `to_block` for inclusive height bounds. Use `field`, `value` and optional `op` to filter by a named scalar ABI parameter. Equality (`eq`) is the default. Integer parameters support `gt`, `gte`, `lt` and `lte`. For example, `?field=amount&op=gte&value=1000000000000000000` keeps the full 256-bit precision. MongoDB schema version 2 backfills fixed-width numeric sort keys for existing rows before serving queries. Integers use decimal strings and binary values use hexadecimal. New rows include the block hash, source transaction index, publication generation and call sender or event emitter. Pre-upgrade rows retain their results and show null for previously unrecorded identity fields. PostgreSQL uses ordinal columns (`p0`, `p1`, …) in ABI schema order. Parameter names remain available through the monitor API.
 
-The adapter deliberately applies no request or connect timeout. When all permits are occupied, it immediately drops each new batch. A destination that accepts connections but never responds can therefore hold every permit indefinitely and keep the sink saturated until shutdown; this is intentional best-effort behavior. Shutdown cancels active attempts immediately. Logs report failure or saturation without the endpoint, response body, or secrets. Syntactically valid unsupported URL schemes are accepted at startup and reported only as send failures.
+Read the committed spans at `GET /monitors/{id}/coverage?limit=200`. Each span records the inclusive start and end, generation, end hash, end parent hash and commit ID. Continue with `after_block` set to the last `through_block`. Empty scans appear alongside scans with matches. For a database upgraded from an earlier release, coverage starts with the first new commit. A shadow rebuild can recover earlier coverage when its source still serves the interval.
 
-Payload contract:
+A filter on `topics.from` addresses the ABI-indexed parameter named `from`. A positive equality, alone or in a conjunction, restricts the candidate logs before ABI decoding. Use the same typed literal as for `params.from`. Logs outside this topic selection cannot create decoder exceptions for that monitor. An unscoped monitor sharing the same target still receives every candidate. Disjunctions, negations, non-indexed comparisons and the ordinary `params.*` filter use local evaluation. Parseon checks the full filter on every successfully decoded candidate.
 
-```json
-{
-  "version": 1,
-  "chain_id": 8453,
-  "block_number": 123,
-  "results": [
-    {
-      "kind": "call",
-      "monitor_id": 7,
-      "tx_hash": "0x…",
-      "from": "0x…",
-      "to": "0x…",
-      "params": { "value": "42" }
-    },
-    {
-      "kind": "event",
-      "monitor_id": 8,
-      "tx_hash": "0x…",
-      "emitter": "0x…",
-      "log_index": 3,
-      "params": { "owner": "0x…" }
-    }
-  ]
-}
+## Webhook delivery
+
+Build with `webhook-sink` and configure `WEBHOOK_URL` and `WEBHOOK_SECRET`. Both storage adapters write the payload in the same transaction as the result and cursor. Deliveries are at least once and ordered within each destination, chain and monitor subscription. The version 2 envelope includes `operation`, `delivery_id`, subscription `sequence`, chain and monitor IDs, generation, block height/hash and a results array. Each result includes its source transaction index and hash. An event also carries its emitter and log index. A call carries its sender and recipient.
+
+Verify the lowercase hex HMAC-SHA256 in `X-Parseon-Signature` over the ASCII `X-Parseon-Timestamp`, a literal period and the exact HTTP body bytes. Check the timestamp against a short receiver-side clock window. Insert the delivery ID under a unique constraint and apply its effects in the same receiver transaction. Return a 2xx acknowledgement after that transaction commits. For example, with PostgreSQL:
+
+```sql
+INSERT INTO received_deliveries (delivery_id) VALUES ($1)
+ON CONFLICT (delivery_id) DO NOTHING RETURNING delivery_id;
 ```
+
+Apply effects only when this statement returns the ID. A lost acknowledgement causes another attempt with the same ID. Successful acknowledgement removes the payload and retains the subscription sequence.
+
+`WEBHOOK_CONCURRENCY` defaults to 16. Each HTTP attempt times out after ten seconds. Workers lease the oldest unacknowledged job in each subscription for 45 seconds. Network failures, 408, 425, 429 and server errors retry with exponential delay up to 32 seconds. Redirects and permanent client rejections block the subscription at its dead letter. Read queue depth, retained payload bytes, blocked subscriptions and oldest enqueue time at `GET /deliveries`. Inspect up to 100 blocked heads with `GET /deliveries/dead` and continue with `?after=<last subscription>`. After correcting the receiver, use `POST /deliveries/{subscription}/{sequence}/redrive`.
+
+`WEBHOOK_RETENTION_BYTES` defaults to 256 MiB of serialized payload per subscription. A full subscription makes the result transaction roll back and backfill resume once capacity returns. Total disk use depends on the number of subscriptions and database overhead. Delivery jobs survive monitor deletion. Changing the destination URL selects a separate queue. Reuse the original URL to drain its backlog.
+
+Worker polls reload cursor, enablement and completion state from storage. Each storage adapter shares compiled ABI targets and filters across both lanes for the active monitor generations. A poll reuses the lane’s decoder index while its ordered monitor IDs and generations match. The Prometheus counter `parseon_monitor_index_total` counts polls by chain and `reused` or `rebuilt` result.
+
+### Backfill limits and retries
+
+`MAX_COMMIT_ROWS` defaults to 1,000. A transaction covers at most this many monitors and contains at most this many decoded results, filter rejections and decode exceptions in total. The worker splits event windows between heights, including after 250 ms spent accumulating rows. It partitions large overlapping monitor groups before writing them. When a single monitor exceeds the limit within one indivisible block, its cursor stays before that block. Increase the limit to publish that monitor. Both storage adapters have a 30-second transaction deadline and reconcile unknown commit outcomes against durable coverage.
+
+When `STORAGE_WRITE_CONCURRENCY` exceeds one, historical work can use at most one fewer permit than the process-wide limit. Live commits share the globally fair write queue. At capacity one, both use the same permit. A slow commit holds its permit through its database outcome and the per-chain preparation window applies backpressure to fetching. Same-chain transactions still serialize publication of the chain checkpoint.
+
+An unavailable range retries with exponential delay from the poll interval, capped at 30 seconds. The retry key includes the monitor, generation and next uncommitted height. Healthy ranges can immediately consume another batch. If a multi-height write exceeds webhook retention, the worker replans and publishes the contiguous prefix before the first delivery that exceeded the cap. A subscription whose next block cannot fit backs off independently from overlapping monitors. A block larger than the cap requires a higher limit before that monitor can advance.
