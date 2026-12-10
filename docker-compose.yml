@@ -6,7 +6,7 @@ services:
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: parseon
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -20,7 +20,7 @@ services:
     image: mongo:8
     command: ["--replSet", "rs0", "--bind_ip_all"]
     ports:
-      - "27017:27017"
+      - "127.0.0.1:27017:27017"
     volumes:
       - mongodata:/data/db
     healthcheck:
@@ -56,8 +56,8 @@ services:
       GOMEMLIMIT: 2700MiB
     mem_limit: 3g
     ports:
-      - "4000:4000"
-      - "4001:4001"
+      - "127.0.0.1:4000:4000"
+      - "127.0.0.1:4001:4001"
     volumes:
       - ./erpc.yaml:/root/erpc.yaml:ro
 

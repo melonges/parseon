@@ -5,6 +5,7 @@ use alloy::primitives::{I256, U256};
 use serde::{Deserialize, Serialize};
 
 use crate::abi::AbiParam;
+use crate::ports::source::IndexedTopics;
 use crate::{Address, B256, BlockNumber, Bytes, DecodedValue, Target};
 
 pub const FILTER_VERSION: i16 = 1;
@@ -78,7 +79,7 @@ impl FilterDefinition {
     ) -> Result<(Self, Filter), FilterError> {
         validate_limits(&expression)?;
         let (expression, compiled) = compile_expression(expression, target, "/filter")?;
-        Ok((Self { version: FILTER_VERSION, expression }, Filter::Expr(compiled)))
+        Ok((Self { version: FILTER_VERSION, expression }, Filter::new(compiled)))
     }
 
     pub fn compile(&self, target: &Target) -> Result<Filter, FilterError> {
@@ -89,7 +90,7 @@ impl FilterDefinition {
             ));
         }
         validate_limits(&self.expression)?;
-        Ok(Filter::Expr(compile_expression(self.expression.clone(), target, "/filter")?.1))
+        Ok(Filter::new(compile_expression(self.expression.clone(), target, "/filter")?.1))
     }
 }
 
@@ -97,14 +98,31 @@ impl FilterDefinition {
 pub enum Filter {
     #[default]
     All,
-    Expr(CompiledExpression),
+    Expr {
+        expression: CompiledExpression,
+        indexed: Option<IndexedTopics>,
+    },
 }
 
 impl Filter {
+    fn new(expression: CompiledExpression) -> Self {
+        let mut indexed = IndexedTopics::default();
+        let indexed = expression.collect_required_topics(&mut indexed).then_some(indexed);
+        Self::Expr { expression, indexed }
+    }
+
+    #[must_use]
+    pub fn indexed_topics(&self) -> Option<IndexedTopics> {
+        match self {
+            Self::All => Some(IndexedTopics::default()),
+            Self::Expr { indexed, .. } => *indexed,
+        }
+    }
+
     pub fn evaluate(&self, context: FilterContext<'_>) -> Result<bool, FilterError> {
         match self {
             Self::All => Ok(true),
-            Self::Expr(expression) => expression.evaluate(context),
+            Self::Expr { expression, .. } => expression.evaluate(context),
         }
     }
 }
@@ -205,6 +223,22 @@ pub enum CompiledExpression {
 }
 
 impl CompiledExpression {
+    fn collect_required_topics(&self, indexed: &mut IndexedTopics) -> bool {
+        match self {
+            Self::And(items) => items.iter().all(|item| item.collect_required_topics(indexed)),
+            Self::Compare {
+                field: ResolvedField::IndexedParameter { position, .. },
+                op: ComparisonOperator::Eq,
+                value,
+            } => {
+                let Some(word) = value.topic_word() else { return true };
+                let existing = indexed.0[*position].replace(word);
+                existing.is_none_or(|old| old == word)
+            }
+            _ => true,
+        }
+    }
+
     fn evaluate(&self, context: FilterContext<'_>) -> Result<bool, FilterError> {
         match self {
             Self::And(expressions) => {
@@ -239,11 +273,13 @@ pub enum ResolvedField {
     CallTo,
     EventEmitter,
     EventLogIndex,
+    IndexedParameter { index: usize, position: usize },
     Parameter(usize),
 }
 
 #[derive(Debug, Clone)]
 pub enum FilterValue {
+    Sequence(Vec<DecodedValue>),
     Uint(U256),
     Int(I256),
     Bool(bool),
@@ -252,8 +288,26 @@ pub enum FilterValue {
     Bytes(Bytes),
 }
 
+impl FilterValue {
+    fn topic_word(&self) -> Option<B256> {
+        match self {
+            Self::Uint(n) => Some(B256::from(n.to_be_bytes::<32>())),
+            Self::Int(n) => Some(B256::from(n.into_raw().to_be_bytes::<32>())),
+            Self::Bool(b) => Some(B256::from(U256::from(u8::from(*b)).to_be_bytes::<32>())),
+            Self::Address(address) => Some(address.into_word()),
+            Self::Bytes(bytes) if bytes.len() <= 32 => {
+                let mut word = B256::ZERO;
+                word[..bytes.len()].copy_from_slice(bytes);
+                Some(word)
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum ValueType {
+    Sequence(DynSolType),
     Uint(usize),
     Int(usize),
     Bool,
@@ -264,6 +318,7 @@ enum ValueType {
 
 #[derive(Clone, Copy)]
 enum RuntimeValue<'a> {
+    Sequence(&'a [DecodedValue]),
     Uint(U256),
     Int(I256),
     Bool(bool),
@@ -413,6 +468,7 @@ fn resolve_field(
     }
     let name = field
         .strip_prefix("params.")
+        .or_else(|| field.strip_prefix("topics."))
         .ok_or_else(|| FilterError::at(path, format!("unknown field `{field}`")))?;
     let params = match target {
         Target::Call(target) => &target.inputs,
@@ -423,14 +479,38 @@ fn resolve_field(
         .enumerate()
         .find(|(_, param)| param.name == name)
         .ok_or_else(|| FilterError::at(path, format!("unknown parameter `{name}`")))?;
-    Ok((ResolvedField::Parameter(index), value_type(param, matches!(target, Target::Event(_)))?))
+    let resolved = if field.starts_with("topics.") {
+        if !matches!(target, Target::Event(_)) || !param.indexed {
+            return Err(FilterError::at(
+                path,
+                "topic field requires an ABI-indexed event parameter",
+            ));
+        }
+        let position = params[..index].iter().filter(|param| param.indexed).count();
+        if position >= 3 {
+            return Err(FilterError::at(path, "indexed topic exceeds EVM limit"));
+        }
+        ResolvedField::IndexedParameter { index, position }
+    } else {
+        ResolvedField::Parameter(index)
+    };
+    Ok((resolved, value_type(param, matches!(target, Target::Event(_)))?))
 }
 
 fn value_type(param: &AbiParam, event: bool) -> Result<ValueType, FilterError> {
-    if event && param.indexed && matches!(&param.ty, DynSolType::String | DynSolType::Bytes) {
+    if event
+        && param.indexed
+        && (crate::abi::composite(&param.ty)
+            || matches!(&param.ty, DynSolType::String | DynSolType::Bytes))
+    {
         return Ok(ValueType::Bytes(Some(32)));
     }
-    Ok(match &param.ty {
+    value_type_for(&param.ty)
+}
+
+fn value_type_for(ty: &DynSolType) -> Result<ValueType, FilterError> {
+    Ok(match ty {
+        ty if crate::abi::composite(ty) => ValueType::Sequence(ty.clone()),
         DynSolType::Uint(bits) => ValueType::Uint(*bits),
         DynSolType::Int(bits) => ValueType::Int(*bits),
         DynSolType::Bool => ValueType::Bool,
@@ -445,6 +525,59 @@ fn value_type(param: &AbiParam, event: bool) -> Result<ValueType, FilterError> {
     })
 }
 
+pub(crate) fn result_literal(
+    param: &AbiParam,
+    event: bool,
+    input: &str,
+) -> Result<serde_json::Value, FilterError> {
+    if crate::abi::composite(&param.ty) {
+        return Err(FilterError::at("/field", "result filtering requires a scalar ABI parameter"));
+    }
+    let ty = value_type(param, event)?;
+    let value = match (&ty, input) {
+        (ValueType::Bool, "true") => serde_json::Value::Bool(true),
+        (ValueType::Bool, "false") => serde_json::Value::Bool(false),
+        _ => serde_json::Value::String(input.to_owned()),
+    };
+    Ok(parse_value(&ty, value, "/value")?.1)
+}
+
+fn parse_sequence(
+    ty: &DynSolType,
+    value: serde_json::Value,
+    path: &str,
+) -> Result<(FilterValue, serde_json::Value), FilterError> {
+    let serde_json::Value::Array(items) = value else {
+        return Err(FilterError::at(path, "expected a positional array"));
+    };
+    if items.len() > 16_384 {
+        return Err(FilterError::at(path, "ABI item limit exceeded"));
+    }
+    let mut values = Vec::with_capacity(items.len());
+    let mut canonical = Vec::with_capacity(items.len());
+    match ty {
+        DynSolType::Tuple(fields) if fields.len() != items.len() => {
+            return Err(FilterError::at(path, "tuple arity mismatch"));
+        }
+        DynSolType::FixedArray(_, len) if *len != items.len() => {
+            return Err(FilterError::at(path, "fixed array length mismatch"));
+        }
+        _ => {}
+    }
+    for (index, item) in items.into_iter().enumerate() {
+        let child = match ty {
+            DynSolType::Array(child) | DynSolType::FixedArray(child, _) => child.as_ref(),
+            DynSolType::Tuple(fields) => &fields[index],
+            _ => return Err(FilterError::at(path, "expected a composite type")),
+        };
+        let (literal, json) =
+            parse_value(&value_type_for(child)?, item, &format!("{path}/{index}"))?;
+        values.push(literal.into());
+        canonical.push(json);
+    }
+    Ok((FilterValue::Sequence(values), serde_json::Value::Array(canonical)))
+}
+
 fn parse_value(
     ty: &ValueType,
     value: serde_json::Value,
@@ -457,6 +590,7 @@ fn parse_value(
             .ok_or_else(|| FilterError::at(path, format!("expected {expected}")))
     };
     Ok(match ty {
+        ValueType::Sequence(ty) => parse_sequence(ty, value, path)?,
         ValueType::Uint(bits) => {
             let value = string(value, "a decimal string")?;
             if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -526,6 +660,20 @@ fn parse_value(
     })
 }
 
+impl From<FilterValue> for DecodedValue {
+    fn from(value: FilterValue) -> Self {
+        match value {
+            FilterValue::Sequence(items) => Self::Sequence(items),
+            FilterValue::Uint(value) => Self::Uint(value),
+            FilterValue::Int(value) => Self::Int(value),
+            FilterValue::Bool(value) => Self::Bool(value),
+            FilterValue::Address(value) => Self::Address(value),
+            FilterValue::String(value) => Self::String(value),
+            FilterValue::Bytes(value) => Self::Bytes(value),
+        }
+    }
+}
+
 fn decode_sample_params(
     params: &[AbiParam],
     event: bool,
@@ -544,14 +692,16 @@ fn decode_sample_params(
             let value = values
                 .remove(&param.name)
                 .ok_or_else(|| FilterError::at(&path, "missing ABI parameter"))?;
-            Ok(match parse_value(&value_type(param, event)?, value, &path)?.0 {
-                FilterValue::Uint(value) => DecodedValue::Uint(value),
-                FilterValue::Int(value) => DecodedValue::Int(value),
-                FilterValue::Bool(value) => DecodedValue::Bool(value),
-                FilterValue::Address(value) => DecodedValue::Address(value),
-                FilterValue::String(value) => DecodedValue::String(value),
-                FilterValue::Bytes(value) => DecodedValue::Bytes(value),
-            })
+            if event && param.indexed && crate::abi::composite(&param.ty) {
+                let hash = value
+                    .get("topic_hash")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| FilterError::at(&path, "expected an indexed topic_hash"))?;
+                return Ok(DecodedValue::TopicHash(
+                    hash.parse().map_err(|_| FilterError::at(&path, "invalid topic hash"))?,
+                ));
+            }
+            Ok(parse_value(&value_type(param, event)?, value, &path)?.0.into())
         })
         .collect()
 }
@@ -577,11 +727,16 @@ fn resolve_value<'a>(
         (ResolvedField::EventLogIndex, FilterContext::Event { log_index, .. }) => {
             RuntimeValue::Uint(U256::from(*log_index))
         }
-        (ResolvedField::Parameter(index), context) => match context
+        (
+            ResolvedField::Parameter(index) | ResolvedField::IndexedParameter { index, .. },
+            context,
+        ) => match context
             .params()
             .get(*index)
             .ok_or_else(|| FilterError::at("/filter", "decoded parameter index is missing"))?
         {
+            DecodedValue::Sequence(items) => RuntimeValue::Sequence(items),
+            DecodedValue::TopicHash(hash) => RuntimeValue::Bytes32(*hash),
             DecodedValue::Uint(value) => RuntimeValue::Uint(*value),
             DecodedValue::Int(value) => RuntimeValue::Int(*value),
             DecodedValue::Bool(value) => RuntimeValue::Bool(*value),
@@ -614,6 +769,16 @@ fn compare(
         }
     }
     Ok(match (left, right) {
+        (RuntimeValue::Sequence(left), FilterValue::Sequence(right)) => match op {
+            ComparisonOperator::Eq => left == right.as_slice(),
+            ComparisonOperator::Ne => left != right.as_slice(),
+            _ => {
+                return Err(FilterError::at(
+                    "/filter/op",
+                    "ordered comparisons require an integer field",
+                ));
+            }
+        },
         (RuntimeValue::Uint(left), FilterValue::Uint(right)) => apply(&left, op, right),
         (RuntimeValue::Int(left), FilterValue::Int(right)) => apply(&left, op, right),
         (RuntimeValue::Bool(left), FilterValue::Bool(right)) => apply(&left, op, right),

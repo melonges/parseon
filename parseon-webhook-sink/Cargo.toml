@@ -11,11 +11,10 @@ workspace = true
 parseon-core = { path = "../parseon-core" }
 anyhow = "1.0"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
-tokio = { version = "1.52", features = ["rt", "sync"] }
+tokio = { version = "1.52", features = ["macros", "rt", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tracing = "0.1"
-
-[dev-dependencies]
-axum = "0.8"
-serde_json = "1.0"
-tokio = { version = "1.52", features = ["macros", "net", "rt-multi-thread", "time"] }
+serde_json = "1"
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"

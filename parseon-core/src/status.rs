@@ -12,6 +12,7 @@ pub enum WorkerState {
     Starting,
     Running,
     Degraded,
+    Suspended,
     Disabled,
 }
 
@@ -23,6 +24,9 @@ pub struct ChainStatusSnapshot {
     pub worker_state: WorkerState,
     pub last_successful_poll_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
+    pub last_successful_commit_at: Option<DateTime<Utc>>,
+    pub lag_blocks: Option<BlockNumber>,
+    pub blocked_ranges: [Option<crate::ports::BlockRange>; 2],
 }
 
 #[derive(Debug, Clone)]
@@ -38,6 +42,9 @@ impl ChainStatus {
             enabled: true,
             finalized_head,
             worker_state: WorkerState::Starting,
+            last_successful_commit_at: None,
+            lag_blocks: None,
+            blocked_ranges: [None; 2],
             last_successful_poll_at: None,
             last_error: None,
         })
@@ -51,6 +58,9 @@ impl ChainStatus {
             enabled: true,
             finalized_head: Some(finalized_head),
             worker_state: WorkerState::Running,
+            last_successful_commit_at: None,
+            lag_blocks: None,
+            blocked_ranges: [None; 2],
             last_successful_poll_at: Some(Utc::now()),
             last_error: None,
         })
@@ -63,6 +73,9 @@ impl ChainStatus {
             enabled: false,
             finalized_head: None,
             worker_state: WorkerState::Disabled,
+            last_successful_commit_at: None,
+            lag_blocks: None,
+            blocked_ranges: [None; 2],
             last_successful_poll_at: None,
             last_error: None,
         })
@@ -74,6 +87,9 @@ impl ChainStatus {
             enabled: true,
             finalized_head: None,
             worker_state: WorkerState::Degraded,
+            last_successful_commit_at: None,
+            lag_blocks: None,
+            blocked_ranges: [None; 2],
             last_successful_poll_at: None,
             last_error: Some(message.into()),
         })
@@ -83,17 +99,40 @@ impl ChainStatus {
         Self { inner: Arc::new(ArcSwap::from_pointee(snapshot)) }
     }
 
+    fn update(&self, apply: impl Fn(&mut ChainStatusSnapshot)) {
+        self.inner.rcu(|old| {
+            let mut next = (**old).clone();
+            apply(&mut next);
+            Arc::new(next)
+        });
+    }
+
+    pub(crate) fn record_commit(&self) {
+        let now = Utc::now();
+        self.update(|status| status.last_successful_commit_at = Some(now));
+    }
+
+    pub(crate) fn record_progress(
+        &self,
+        finalized_head: BlockNumber,
+        lag: BlockNumber,
+        lane: usize,
+        blocked: Option<crate::ports::BlockRange>,
+    ) {
+        self.update(|status| {
+            status.finalized_head = Some(finalized_head);
+            status.lag_blocks = Some(lag);
+            status.blocked_ranges[lane] = blocked;
+        });
+    }
+
     pub fn record_success(&self, finalized_head: BlockNumber) {
-        let prev = self.inner.load();
-        let next = ChainStatusSnapshot {
-            chain_id: prev.chain_id,
-            enabled: prev.enabled,
-            finalized_head: Some(finalized_head),
-            worker_state: WorkerState::Running,
-            last_successful_poll_at: Some(Utc::now()),
-            last_error: None,
-        };
-        self.inner.store(Arc::new(next));
+        self.update(|status| {
+            status.finalized_head = Some(finalized_head);
+            status.worker_state = WorkerState::Running;
+            status.last_successful_poll_at = Some(Utc::now());
+            status.last_error = None;
+        });
     }
 
     #[expect(
@@ -102,17 +141,19 @@ impl ChainStatus {
     )]
     pub fn record_error(&self, error: &anyhow::Error) -> String {
         let message = safe_error_message(error);
-        let prev = self.inner.load();
-        let next = ChainStatusSnapshot {
-            chain_id: prev.chain_id,
-            enabled: prev.enabled,
-            finalized_head: prev.finalized_head,
-            worker_state: WorkerState::Degraded,
-            last_successful_poll_at: prev.last_successful_poll_at,
-            last_error: Some(message.clone()),
-        };
-        self.inner.store(Arc::new(next));
+        self.update(|status| {
+            status.worker_state = WorkerState::Degraded;
+            status.last_error = Some(message.clone());
+        });
         message
+    }
+
+    pub fn record_suspension(&self, conflict: &crate::CheckpointMismatch) {
+        self.update(|status| {
+            status.worker_state = WorkerState::Suspended;
+            status.enabled = false;
+            status.last_error = Some(conflict.to_string());
+        });
     }
 
     #[must_use]
@@ -135,12 +176,17 @@ impl RuntimeStatus {
         self.inner.write().remove(&chain_id);
     }
 
+    #[must_use]
+    pub fn get(&self, chain_id: ChainId) -> Option<ChainStatusSnapshot> {
+        self.inner.read().get(&chain_id).map(ChainStatus::snapshot)
+    }
+
     pub fn snapshot(&self) -> Vec<ChainStatusSnapshot> {
         self.inner.read().values().map(ChainStatus::snapshot).collect()
     }
 }
 
-fn safe_error_message(error: &anyhow::Error) -> String {
+pub(crate) fn safe_error_message(error: &anyhow::Error) -> String {
     if error
         .chain()
         .any(|cause| cause.downcast_ref::<crate::ports::BlockSourceRequestError>().is_some())

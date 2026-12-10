@@ -1,28 +1,30 @@
-use super::prepare::PreparedBlock;
-use super::{BlockNumber, Chain, PollContext};
+use super::PollContext;
 use crate::DecodedResult;
-use crate::ports::{BlockCommit, InFlightGuard, SinkBatch};
+use crate::ports::{BlockCommit, InFlightGuard};
 
 pub(super) enum CommitOutcome {
     Committed(usize),
     Cancelled,
 }
 
-pub(super) async fn commit_prepared(
-    chain: Chain,
+pub(super) async fn publish(
     context: PollContext<'_>,
-    prepared: PreparedBlock,
-    progress: &mut [Option<BlockNumber>],
+    commit: BlockCommit,
 ) -> anyhow::Result<CommitOutcome> {
+    let chain = commit.chain;
     let calls =
-        prepared.results.iter().filter(|result| matches!(result, DecodedResult::Call(_))).count()
+        commit.results.iter().filter(|result| matches!(result, DecodedResult::Call(_))).count()
             as u64;
-    let events = prepared.results.len() as u64 - calls;
-    let commit = BlockCommit {
-        chain,
-        block_number: prepared.block_number,
-        monitors: prepared.monitors,
-        results: prepared.results,
+    let heights = commit.boundary.number.saturating_sub(commit.from_block).saturating_add(1);
+    let events = commit.results.len() as u64 - calls;
+    let _history_permit = if let Some(history) = context.history_writes {
+        tokio::select! {
+            biased;
+            () = context.cancel.cancelled() => return Ok(CommitOutcome::Cancelled),
+            permit = history.acquire() => Some(permit?),
+        }
+    } else {
+        None
     };
     let permit = tokio::select! {
         biased;
@@ -36,30 +38,31 @@ pub(super) async fn commit_prepared(
     drop(permit);
     match result {
         Ok(()) => {
-            context.telemetry.record_commit(chain.id, calls, events, "success", started.elapsed());
-            if context.sink.enabled() {
-                match SinkBatch::new(chain, commit.block_number, &commit.monitors, &commit.results)
-                {
-                    Ok(Some(batch)) => context.sink.submit(batch),
-                    Ok(None) => {}
-                    Err(error) => tracing::warn!(
-                        chain_id = chain.id,
-                        block_number = commit.block_number,
-                        %error,
-                        "failed to encode committed sink batch"
-                    ),
-                }
+            if let Some(status) = context.status {
+                status.record_commit();
             }
-            for monitor_index in prepared.monitor_indices {
-                let cursor = progress
-                    .get_mut(monitor_index)
-                    .ok_or_else(|| anyhow::anyhow!("block plan references unknown monitor"))?;
-                *cursor = Some(prepared.block_number);
+            context.telemetry.record_commit(
+                chain.id,
+                heights,
+                calls,
+                events,
+                "success",
+                started.elapsed(),
+            );
+            if !commit.results.is_empty() {
+                context.sink.notify();
             }
             Ok(CommitOutcome::Committed(commit.results.len()))
         }
         Err(error) => {
-            context.telemetry.record_commit(chain.id, calls, events, "error", started.elapsed());
+            context.telemetry.record_commit(
+                chain.id,
+                heights,
+                calls,
+                events,
+                "error",
+                started.elapsed(),
+            );
             Err(error)
         }
     }

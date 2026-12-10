@@ -9,4 +9,5 @@ workspace = true
 
 [dependencies]
 parseon-core = { path = "../parseon-core" }
-moka = { version = "0.12", default-features = false, features = ["sync"] }
+lru = "0.16"
+parking_lot = "0.12"

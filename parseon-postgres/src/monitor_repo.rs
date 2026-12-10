@@ -1,4 +1,5 @@
 use chrono::{DateTime, Utc};
+use parseon_core::ports::storage::RegistryError;
 use serde::{Deserialize, Serialize};
 use sqlx::types::Json;
 use sqlx::{FromRow, PgPool};
@@ -28,6 +29,10 @@ impl StoredParam {
 
 #[derive(Debug, Clone, FromRow)]
 pub(crate) struct MonitorRecord {
+    #[sqlx(default)]
+    pub active_id: Option<i64>,
+    pub decode_policy: String,
+    pub definition: Option<Json<parseon_core::ports::storage::DefinitionMetadata>>,
     pub id: i64,
     pub chain_id: i64,
     pub address: Vec<u8>,
@@ -36,6 +41,8 @@ pub(crate) struct MonitorRecord {
     pub param_schema: Json<Vec<StoredParam>>,
     pub start_block: i64,
     pub end_block: Option<i64>,
+    pub generation: i64,
+    pub cursor_hash: Option<Vec<u8>>,
     pub cursor: Option<i64>,
     pub completed: bool,
     pub enabled: bool,
@@ -82,12 +89,20 @@ pub(crate) async fn create_prepared(pool: &PgPool, input: &NewMonitor) -> AppRes
             .bind(chain_id)
             .fetch_optional(&mut *tx)
             .await?;
-    anyhow::ensure!(chain_exists.is_some(), "chain {} not found", input.chain.id);
+    anyhow::ensure!(chain_exists.is_some(), RegistryError::NotFound("chain"));
+    if let Some(origin) = input.definition.rebuild {
+        sqlx::query("SELECT id FROM monitors WHERE id=$1 FOR KEY SHARE")
+            .bind(pg_types::to_i64(origin.monitor_id, "monitor id")?)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(RegistryError::NotFound("monitor"))?;
+    }
     let row = sqlx::query_as::<_, MonitorRecord>(
         "INSERT INTO monitors
              (chain_id, address, kind, signature_hash, param_schema, start_block, end_block,
-              filter_ast, filter_version)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+              filter_ast, filter_version, decode_policy, definition, generation)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+           ON CONFLICT DO NOTHING
            RETURNING *",
     )
     .bind(chain_id)
@@ -99,12 +114,35 @@ pub(crate) async fn create_prepared(pool: &PgPool, input: &NewMonitor) -> AppRes
     .bind(end_block)
     .bind(filter_ast)
     .bind(filter_version)
-    .fetch_one(&mut *tx)
+    .bind(input.decode_policy.as_str())
+    .bind(Json(&input.definition))
+    .bind(input.definition.initial_generation()?)
+    .fetch_optional(&mut *tx)
     .await?;
+    let Some(row) = row else {
+        let manifest = input
+            .definition
+            .manifest
+            .as_ref()
+            .ok_or(RegistryError::Conflict("monitor already exists"))?;
+        let existing = sqlx::query_as::<_, MonitorRecord>(MANIFEST_QUERY)
+            .bind(&manifest.name)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(RegistryError::Conflict("manifest changed concurrently"))?;
+        anyhow::ensure!(
+            existing.definition.as_ref().and_then(|d| d.manifest.as_ref()) == Some(manifest),
+            RegistryError::Conflict("manifest name belongs to a different definition")
+        );
+        tx.commit().await?;
+        return Ok(existing);
+    };
     dyn_table::create_result_table(&mut tx, row.id, &row.kind, &params).await?;
     tx.commit().await?;
     Ok(row)
 }
+
+pub(crate) const MANIFEST_QUERY: &str = "SELECT m.*,p.active_id FROM monitors m LEFT JOIN monitor_publications p ON p.monitor_id=m.id WHERE definition->'manifest'->>'name' = $1";
 
 pub(crate) async fn list(
     pool: &PgPool,
@@ -112,7 +150,7 @@ pub(crate) async fn list(
 ) -> AppResult<Vec<MonitorRecord>> {
     let chain_id = chain_id.map(|id| pg_types::to_i64(id, "chain id")).transpose()?;
     let rows = sqlx::query_as::<_, MonitorRecord>(
-        "SELECT * FROM monitors WHERE ($1::BIGINT IS NULL OR chain_id = $1) ORDER BY id",
+        "SELECT m.*,p.active_id FROM monitors m LEFT JOIN monitor_publications p ON p.monitor_id=m.id WHERE ($1::BIGINT IS NULL OR chain_id = $1) ORDER BY m.id",
     )
     .bind(chain_id)
     .fetch_all(pool)
@@ -127,10 +165,11 @@ pub(crate) async fn count(pool: &PgPool) -> AppResult<usize> {
 
 pub(crate) async fn get(pool: &PgPool, id: MonitorId) -> AppResult<MonitorRecord> {
     let id = pg_types::to_monitor_id(id)?;
-    let row = sqlx::query_as::<_, MonitorRecord>("SELECT * FROM monitors WHERE id = $1")
+    let row = sqlx::query_as::<_, MonitorRecord>("SELECT m.*,p.active_id FROM monitors m LEFT JOIN monitor_publications p ON p.monitor_id=m.id WHERE m.id = $1")
         .bind(id)
-        .fetch_one(pool)
-        .await?;
+        .fetch_optional(pool)
+        .await?
+        .ok_or(RegistryError::NotFound("monitor"))?;
     Ok(row)
 }
 
@@ -142,13 +181,49 @@ pub(crate) async fn delete(pool: &PgPool, id: MonitorId) -> AppResult<()> {
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("monitor {id} not found"))?;
+            .ok_or_else(|| anyhow::Error::new(RegistryError::NotFound("monitor")))?;
 
-    dyn_table::drop_result_table(&mut tx, current.id).await?;
-    let res = sqlx::query("DELETE FROM monitors WHERE id = $1").bind(id).execute(&mut *tx).await?;
-    debug_assert_eq!(res.rows_affected(), 1);
+    let active: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM monitor_publications WHERE active_id=$1)")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    anyhow::ensure!(!active, RegistryError::Conflict("monitor is a published revision"));
+    let members = revision_ids(&mut tx, current.id).await?;
+    sqlx::query("DELETE FROM monitor_publications WHERE monitor_id=$1")
+        .bind(current.id)
+        .execute(&mut *tx)
+        .await?;
+    for &physical in &members {
+        dyn_table::drop_result_table(&mut tx, physical).await?;
+    }
+    sqlx::query("DELETE FROM monitors WHERE id=ANY($1)").bind(&members).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(())
+}
+
+pub(crate) async fn revision_ids(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    logical_id: i64,
+) -> AppResult<Vec<i64>> {
+    Ok(sqlx::query_scalar("SELECT id FROM monitors WHERE id=$1 OR definition->'rebuild'->>'monitor_id'=$1::bigint::text ORDER BY id FOR KEY SHARE")
+        .bind(logical_id).fetch_all(&mut **tx).await?)
+}
+
+pub(crate) async fn lock_publication(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    logical_id: i64,
+) -> AppResult<Option<i64>> {
+    let shadow: bool = sqlx::query_scalar("SELECT definition->'rebuild'->>'monitor_id' IS NOT NULL FROM monitors WHERE id=$1 FOR UPDATE")
+        .bind(logical_id).fetch_optional(&mut **tx).await?.ok_or(RegistryError::NotFound("monitor"))?;
+    anyhow::ensure!(
+        !shadow,
+        RegistryError::Conflict("manage revisions through their logical monitor")
+    );
+    Ok(sqlx::query_scalar("SELECT active_id FROM monitor_publications WHERE monitor_id=$1")
+        .bind(logical_id)
+        .fetch_optional(&mut **tx)
+        .await?)
 }
 
 pub(crate) async fn set_enabled(
@@ -157,16 +232,20 @@ pub(crate) async fn set_enabled(
     enabled: bool,
 ) -> AppResult<MonitorRecord> {
     let id = pg_types::to_monitor_id(id)?;
+    let mut tx = pool.begin().await?;
+    let id = lock_publication(&mut tx, id).await?.unwrap_or(id);
     let row = sqlx::query_as::<_, MonitorRecord>(
         "UPDATE monitors
-             SET enabled = $1, updated_at = NOW()
+             SET generation = generation + (enabled <> $1)::int, enabled = $1, updated_at = NOW()
            WHERE id = $2
            RETURNING *",
     )
     .bind(enabled)
     .bind(id)
-    .fetch_one(pool)
-    .await?;
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(RegistryError::NotFound("monitor"))?;
+    tx.commit().await?;
     Ok(row)
 }
 

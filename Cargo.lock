@@ -3487,25 +3487,30 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "async-trait",
+ "base64",
  "chrono",
  "criterion",
  "futures-util",
+ "hmac 0.12.1",
  "parking_lot",
  "rustc-hash",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror",
  "tokio",
  "tokio-util",
  "tracing",
  "url",
+ "uuid",
 ]
 
 [[package]]
 name = "parseon-memory-cache"
 version = "0.8.0"
 dependencies = [
- "moka",
+ "lru",
+ "parking_lot",
  "parseon-core",
 ]
 
@@ -3524,6 +3529,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -3552,9 +3558,12 @@ dependencies = [
  "anyhow",
  "async-trait",
  "futures-util",
+ "httpdate",
  "parking_lot",
  "parseon-core",
+ "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror",
  "tokio",
  "tower",
@@ -3577,9 +3586,12 @@ dependencies = [
  "parseon-rpc",
  "parseon-webhook-sink",
  "prometheus-client",
+ "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sqlx",
+ "subtle",
  "thiserror",
  "tokio",
  "tokio-util",
@@ -3597,10 +3609,12 @@ name = "parseon-webhook-sink"
 version = "0.8.0"
 dependencies = [
  "anyhow",
- "axum",
+ "hex",
+ "hmac 0.12.1",
  "parseon-core",
  "reqwest",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "tokio-util",
  "tracing",

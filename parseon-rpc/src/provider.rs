@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -15,15 +15,18 @@ use alloy::transports::http::reqwest::Client;
 use anyhow::Context;
 use async_trait::async_trait;
 use futures_util::{StreamExt, stream};
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{OwnedRwLockReadGuard, RwLock, Semaphore, SemaphorePermit};
 
+use crate::adaptive::{LogWidth, ReceiptCosts, ReceiptWork, Receipts};
 use crate::fetch;
 use crate::transport::RotatingHttp;
 use parseon_core::ports::{
     BlockRange, BlockSource, BlockSourceFactory, BlockSourceRequestError, InFlightGuard, LogQuery,
     LogTarget, NoopTelemetry, Telemetry,
 };
-use parseon_core::{BlockNumber, ChainId, ExecutionOutcome, SourceBlock, SourceLog, TxHash, Url};
+use parseon_core::{
+    BlockNumber, BlockRef, Chain, ChainId, ExecutionOutcome, SourceBlock, SourceLog, TxHash, Url,
+};
 
 pub(crate) type HttpProvider = RootProvider<AnyNetwork>;
 
@@ -31,8 +34,11 @@ const CAPABILITY_UNKNOWN: u8 = 0;
 const CAPABILITY_SUPPORTED: u8 = 1;
 const CAPABILITY_UNSUPPORTED: u8 = 2;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct RpcConfig {
+    pub credit_count_header: Option<alloy::transports::http::reqwest::header::HeaderName>,
+    pub sqd_archive: bool,
+    pub sqd_overlap: NonZeroU64,
     pub request_concurrency: NonZeroUsize,
     pub batch_size: NonZeroUsize,
 }
@@ -40,6 +46,9 @@ pub struct RpcConfig {
 impl Default for RpcConfig {
     fn default() -> Self {
         Self {
+            credit_count_header: None,
+            sqd_archive: false,
+            sqd_overlap: NonZeroU64::new(4).expect("4 is non-zero"),
             request_concurrency: NonZeroUsize::new(16).expect("16 is non-zero"),
             batch_size: NonZeroUsize::new(20).expect("20 is non-zero"),
         }
@@ -47,6 +56,12 @@ impl Default for RpcConfig {
 }
 
 pub struct JsonRpcBlockSource {
+    receipt_costs: parking_lot::Mutex<ReceiptCosts>,
+    log_widths: [parking_lot::Mutex<LogWidth>; 64],
+    archive: Option<Arc<dyn parseon_core::ports::source::HistoricalLogSource>>,
+    sqd_overlap: NonZeroU64,
+    observed_head: AtomicU64,
+    generation: Arc<RwLock<u64>>,
     provider: HttpProvider,
     transport: Option<RotatingHttp>,
     request_concurrency: usize,
@@ -78,25 +93,48 @@ impl JsonRpcBlockSourceFactory {
 }
 
 impl BlockSourceFactory for JsonRpcBlockSourceFactory {
+    fn historical_source(
+        &self,
+        chain: Chain,
+        target: &parseon_core::Target,
+        start: BlockNumber,
+        head: BlockNumber,
+    ) -> &'static str {
+        if self.config.sqd_archive
+            && crate::archive::dataset(chain).is_some()
+            && matches!(target, parseon_core::Target::Event(_))
+            && head.saturating_sub(start) >= crate::archive::LIVE_DEPTH
+        {
+            "sqd-finalized-events+rpc"
+        } else {
+            "json-rpc"
+        }
+    }
+
     fn connect(&self, rpc_url: &Url) -> anyhow::Result<Arc<dyn BlockSource>> {
-        Ok(Arc::new(JsonRpcBlockSource::connect(rpc_url, self.config, self.telemetry.clone())?))
+        Ok(Arc::new(JsonRpcBlockSource::connect(rpc_url, &self.config, self.telemetry.clone())?))
     }
 }
 
 impl JsonRpcBlockSource {
     pub fn connect(
         rpc_url: &Url,
-        config: RpcConfig,
+        config: &RpcConfig,
         telemetry: Arc<dyn Telemetry>,
     ) -> anyhow::Result<Self> {
-        let (provider, transport) = build(rpc_url)?;
-        Ok(Self::with_transport(provider, Some(transport), config, telemetry))
+        let (provider, transport) =
+            build(rpc_url, config.credit_count_header.clone(), telemetry.clone())?;
+        let mut source = Self::with_transport(provider, Some(transport), config, telemetry);
+        if config.sqd_archive {
+            source.archive = Some(Arc::new(crate::archive::SqdArchive::new()?));
+        }
+        Ok(source)
     }
 
     #[cfg(test)]
     fn with_provider(
         provider: HttpProvider,
-        config: RpcConfig,
+        config: &RpcConfig,
         telemetry: Arc<dyn Telemetry>,
     ) -> Self {
         Self::with_transport(provider, None, config, telemetry)
@@ -105,15 +143,21 @@ impl JsonRpcBlockSource {
     fn with_transport(
         provider: HttpProvider,
         transport: Option<RotatingHttp>,
-        config: RpcConfig,
+        config: &RpcConfig,
         telemetry: Arc<dyn Telemetry>,
     ) -> Self {
         let request_concurrency = config.request_concurrency.get();
         Self {
+            generation: Arc::new(RwLock::new(0)),
             provider,
             transport,
             request_concurrency,
             batch_size: config.batch_size.get(),
+            archive: None,
+            sqd_overlap: config.sqd_overlap,
+            receipt_costs: parking_lot::Mutex::default(),
+            log_widths: std::array::from_fn(|_| parking_lot::Mutex::default()),
+            observed_head: AtomicU64::new(0),
             permits: Semaphore::new(request_concurrency),
             chain_id: OnceLock::new(),
             batch_capability: AtomicU8::new(CAPABILITY_UNKNOWN),
@@ -123,7 +167,12 @@ impl JsonRpcBlockSource {
     }
 
     async fn acquire(&self) -> anyhow::Result<SemaphorePermit<'_>> {
-        Ok(self.permits.acquire().await?)
+        let started = Instant::now();
+        let permit = self.permits.acquire().await?;
+        if let Some(chain) = self.chain_id.get() {
+            self.telemetry.rpc_wait(*chain, "permit", started.elapsed());
+        }
+        Ok(permit)
     }
 
     async fn observed<T, F>(
@@ -155,6 +204,7 @@ impl JsonRpcBlockSource {
 
     async fn single_receipts(
         &self,
+        block: BlockRef,
         transaction_hashes: &[TxHash],
     ) -> anyhow::Result<Vec<ExecutionOutcome>> {
         let mut receipts =
@@ -162,7 +212,7 @@ impl JsonRpcBlockSource {
                 self.observed(
                     "receipts",
                     "single",
-                    fetch::fetch_receipt(&self.provider, transaction_hash),
+                    fetch::fetch_receipt(&self.provider, transaction_hash, block),
                 )
             }))
             .buffered(self.request_concurrency);
@@ -175,13 +225,18 @@ impl JsonRpcBlockSource {
 
     async fn batched_receipts(
         &self,
+        block: BlockRef,
         transaction_hashes: &[TxHash],
     ) -> anyhow::Result<Vec<ExecutionOutcome>> {
         let starts = (0..transaction_hashes.len()).step_by(self.batch_size);
         let mut batches = stream::iter(starts.map(|start| {
             let end = start.saturating_add(self.batch_size).min(transaction_hashes.len());
             let chunk = &transaction_hashes[start..end];
-            self.observed("receipts", "batch", fetch::fetch_receipt_batch(&self.provider, chunk))
+            self.observed(
+                "receipts",
+                "batch",
+                fetch::fetch_receipt_batch(&self.provider, block, chunk),
+            )
         }))
         .buffered(self.request_concurrency);
         let mut out = Vec::with_capacity(transaction_hashes.len());
@@ -193,28 +248,51 @@ impl JsonRpcBlockSource {
 
     async fn optimized_receipts(
         &self,
-        block_number: BlockNumber,
+        block: BlockRef,
+        transaction_count: usize,
         transaction_hashes: &[TxHash],
     ) -> anyhow::Result<Vec<ExecutionOutcome>> {
         if transaction_hashes.is_empty() {
             return Ok(Vec::new());
         }
+        anyhow::ensure!(
+            transaction_hashes.len() <= transaction_count,
+            "more receipt candidates than transactions in block"
+        );
         if transaction_hashes.len() == 1 {
-            return self.single_receipts(transaction_hashes).await;
+            return self.single_receipts(block, transaction_hashes).await;
         }
 
-        if transaction_hashes.len() > self.batch_size
-            && self.block_receipts_capability.load(Ordering::Relaxed) != CAPABILITY_UNSUPPORTED
+        let can_batch = self.batch_capability.load(Ordering::Relaxed) != CAPABILITY_UNSUPPORTED;
+        let work = ReceiptWork::new(
+            transaction_count,
+            transaction_hashes.len(),
+            self.batch_size,
+            can_batch,
+        );
+        if self.block_receipts_capability.load(Ordering::Relaxed) != CAPABILITY_UNSUPPORTED
+            && self.receipt_costs.lock().prefer_block(&work)
         {
+            let started = Instant::now();
             let block_receipts = self
                 .observed("receipts", "block_receipts", async {
-                    fetch::fetch_block_receipts(&self.provider, block_number, transaction_hashes)
-                        .await
+                    fetch::fetch_block_receipts(
+                        &self.provider,
+                        block,
+                        transaction_count,
+                        transaction_hashes,
+                    )
+                    .await
                 })
                 .await;
             match block_receipts {
                 Ok(receipts) => {
                     self.block_receipts_capability.store(CAPABILITY_SUPPORTED, Ordering::Relaxed);
+                    self.receipt_costs.lock().observe(
+                        Receipts::WholeBlock,
+                        &work,
+                        started.elapsed(),
+                    );
                     return Ok(receipts);
                 }
                 Err(error) if block_receipts_unavailable(&error) => {
@@ -228,9 +306,11 @@ impl JsonRpcBlockSource {
             }
         }
 
-        if self.batch_capability.load(Ordering::Relaxed) != CAPABILITY_UNSUPPORTED {
-            match self.batched_receipts(transaction_hashes).await {
+        if can_batch {
+            let started = Instant::now();
+            match self.batched_receipts(block, transaction_hashes).await {
                 Ok(receipts) => {
+                    self.receipt_costs.lock().observe(Receipts::Targeted, &work, started.elapsed());
                     self.batch_capability.store(CAPABILITY_SUPPORTED, Ordering::Relaxed);
                     return Ok(receipts);
                 }
@@ -244,18 +324,108 @@ impl JsonRpcBlockSource {
                 Err(error) => return Err(error),
             }
         }
-        self.single_receipts(transaction_hashes).await
+        let started = Instant::now();
+        let outcomes = self.single_receipts(block, transaction_hashes).await?;
+        let work =
+            ReceiptWork::new(transaction_count, transaction_hashes.len(), self.batch_size, false);
+        self.receipt_costs.lock().observe(Receipts::Targeted, &work, started.elapsed());
+        Ok(outcomes)
+    }
+
+    async fn rpc_logs(
+        &self,
+        query: LogQuery,
+        boundary: Option<BlockRef>,
+    ) -> anyhow::Result<Vec<SourceLog>> {
+        let expected = query.block().or(boundary);
+        let range = query.range();
+        let logs = self.adaptive_logs(query).await.map_err(source_request_error)?;
+        for group in logs.chunk_by(|a, b| a.block_number == b.block_number) {
+            let number = group[0].block_number.context("finalized log is missing block number")?;
+            anyhow::ensure!(
+                (range.start()..=range.end()).contains(&number),
+                "log outside requested range"
+            );
+            self.observed("header", "verify_logs", async {
+                let block = self.provider.get_block_by_number(number.into()).await?
+                    .with_context(|| format!("block {number} not found"))?;
+                anyhow::ensure!(block.header().number == number, "log header height mismatch");
+                if let Some(expected) = expected.filter(|pin| pin.number == number) {
+                    expected.verify_observation(BlockRef { chain: expected.chain, number, hash: block.header().hash, parent_hash: block.header().parent_hash })?;
+                }
+                let transactions: Vec<_> = block.transactions().hashes().collect();
+                for log in group {
+                    let index = usize::try_from(log.transaction_index)?;
+                    let tx = log.transaction_hash.context("finalized log is missing transaction hash")?;
+                    anyhow::ensure!(!log.removed && log.block_hash == block.header().hash && transactions.get(index) == Some(&tx),
+                        "log does not belong to its claimed finalized block {number} and transaction {tx}");
+                }
+                Ok(())
+            }).await.map_err(source_request_error)?;
+        }
+        Ok(logs)
+    }
+
+    async fn archive_logs(
+        &self,
+        source: &dyn parseon_core::ports::source::HistoricalLogSource,
+        chain: Chain,
+        query: &LogQuery,
+    ) -> anyhow::Result<Vec<SourceLog>> {
+        let end = query.range().end();
+        let mut next = query.range().start();
+        let mut rows = Vec::new();
+        let mut previous_hash = None;
+        loop {
+            let remaining = BlockRange::new(next, end).context("invalid historical log range")?;
+            let subquery = LogQuery::new(remaining, query.targets().to_vec());
+            let mut page = self.observed("logs", "sqd", source.read_page(chain, &subquery)).await?;
+            anyhow::ensure!(
+                Some(page.source) == source.dataset(chain)
+                    && page.first.chain == chain
+                    && page.last.chain == chain
+                    && page.first.number == next
+                    && (next..=end).contains(&page.last.number),
+                "invalid historical page coverage"
+            );
+            anyhow::ensure!(
+                previous_hash.is_none_or(|hash| hash == page.first.parent_hash),
+                "archive page parent disagrees with previous boundary"
+            );
+            let boundary = self.block_ref(chain, page.last.number).await?;
+            anyhow::ensure!(
+                boundary == page.last,
+                "archive and RPC boundary hashes disagree at {}",
+                boundary.number
+            );
+            let overlap_start =
+                page.last.number.saturating_sub(self.sqd_overlap.get() - 1).max(next);
+            let overlap =
+                BlockRange::new(overlap_start, page.last.number).context("invalid overlap")?;
+            let rpc = self
+                .rpc_logs(LogQuery::new(overlap, query.targets().to_vec()), Some(boundary))
+                .await?;
+            let start = page.logs.partition_point(|log| log.block_number < Some(overlap_start));
+            anyhow::ensure!(page.logs[start..] == rpc, "archive and RPC overlap logs disagree");
+            rows.append(&mut page.logs);
+            if page.last.number == end {
+                return Ok(rows);
+            }
+            previous_hash = Some(page.last.hash);
+            next = page.last.number.checked_add(1).context("archive position overflow")?;
+        }
     }
 
     async fn adaptive_logs(&self, query: LogQuery) -> anyhow::Result<Vec<SourceLog>> {
         if query.is_empty() {
             return Ok(Vec::new());
         }
+        let pinned = query.block();
         let (range, targets) = query.into_parts();
         let mut queries = stream::iter(
             exact_log_filters(&targets)
                 .into_iter()
-                .map(|filter| self.adaptive_filter_logs(range, filter)),
+                .map(|filter| self.adaptive_filter_logs(range, filter, pinned)),
         )
         .buffer_unordered(self.request_concurrency);
         let mut logs = Vec::new();
@@ -269,34 +439,58 @@ impl JsonRpcBlockSource {
     async fn adaptive_filter_logs(
         &self,
         requested: BlockRange,
-        mut filter: Filter,
+        filter: Filter,
+        pinned: Option<BlockRef>,
     ) -> anyhow::Result<Vec<SourceLog>> {
-        let mut pending = vec![requested];
+        let learned = &self.log_widths[width_bucket(&filter)];
+        let mut pending = vec![(requested, filter)];
         let mut logs = Vec::new();
-        while let Some(range) = pending.pop() {
+        while let Some((mut range, mut filter)) = pending.pop() {
+            let width = learned.lock().limit;
+            let stop = range.start().saturating_add(width - 1);
+            if stop < range.end() {
+                pending.push((
+                    BlockRange::new(stop + 1, range.end()).expect("ordered remainder"),
+                    filter.clone(),
+                ));
+                range = BlockRange::new(range.start(), stop).expect("positive width");
+            }
             let strategy = if range.start() == range.end() { "single" } else { "range" };
-            filter.block_option = (range.start()..=range.end()).into();
-            match self
-                .observed("logs", strategy, async {
-                    fetch::fetch_logs(&self.provider, &filter).await
-                })
-                .await
-            {
-                Ok(mut fetched) => logs.append(&mut fetched),
-                Err(error) if log_range_limited(&error) && range.start() < range.end() => {
-                    let middle = range.start().midpoint(range.end());
-                    let left = parseon_core::ports::BlockRange::new(range.start(), middle)
-                        .expect("split log range is ordered");
-                    let right = parseon_core::ports::BlockRange::new(middle + 1, range.end())
-                        .expect("split log range is ordered");
-                    pending.push(right);
-                    pending.push(left);
+            filter.block_option = pinned
+                .map_or_else(|| (range.start()..=range.end()).into(), |block| block.hash.into());
+            let start = Instant::now();
+            let attempt =
+                self.observed("logs", strategy, fetch::fetch_logs(&self.provider, &filter)).await;
+            match attempt {
+                Ok(mut fetched) => {
+                    let span = range.end().saturating_sub(range.start()).saturating_add(1);
+                    let bytes = fetched
+                        .iter()
+                        .map(|log| log.data.len() + 32 * log.topics.len() + 128)
+                        .sum::<usize>();
+                    learned.lock().success(span, bytes, start.elapsed());
+                    logs.append(&mut fetched);
                 }
-                Err(error) if log_range_limited(&error) => {
-                    return Err(error.context(format!(
-                        "log query limit exceeded for single block {}",
-                        range.start()
-                    )));
+                Err(error) if log_range_limited(&error) && range.start() < range.end() => {
+                    let half = range.start().midpoint(range.end()) - range.start() + 1;
+                    learned.lock().shrink(half);
+                    pending.push((range, filter));
+                }
+                Err(error)
+                    if log_range_limited(&error)
+                        || (pinned.is_some()
+                            && rpc_error_response(&error).is_some_and(|(code, message, _)| {
+                                code == -32602 || message.to_ascii_lowercase().contains("blockhash")
+                            })) =>
+                {
+                    if let Some((left, right)) = split_targets(&filter) {
+                        pending.push((range, right));
+                        pending.push((range, left));
+                    } else {
+                        let found = self.observed("logs", "block_receipts", fetch::logs_from_receipts(&self.provider,range.start(),&filter,pinned))
+                            .await.with_context(||format!("log query limit exceeded for single block {}; receipt reconciliation failed",range.start()))?;
+                        logs.extend(found);
+                    }
                 }
                 Err(error) => return Err(error),
             }
@@ -305,7 +499,58 @@ impl JsonRpcBlockSource {
     }
 }
 
+fn width_bucket(filter: &Filter) -> usize {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut addresses = filter.address.iter().collect::<Vec<_>>();
+    addresses.sort_unstable();
+    let mut hasher = DefaultHasher::new();
+    addresses.hash(&mut hasher);
+    for position in &filter.topics {
+        let mut topics = position.iter().collect::<Vec<_>>();
+        topics.sort_unstable();
+        topics.hash(&mut hasher);
+    }
+    usize::from(hasher.finish().to_le_bytes()[0] % 64)
+}
+
+fn split_targets(filter: &Filter) -> Option<(Filter, Filter)> {
+    if filter.address.len() > 1 {
+        let addresses = filter.address.iter().copied().collect::<Vec<_>>();
+        let (left, right) = addresses.split_at(addresses.len() / 2);
+        Some((filter.clone().address(left.to_vec()), filter.clone().address(right.to_vec())))
+    } else if filter.topics[0].len() > 1 {
+        let topics = filter.topics[0].iter().copied().collect::<Vec<_>>();
+        let (left, right) = topics.split_at(topics.len() / 2);
+        Some((
+            filter.clone().event_signature(left.to_vec()),
+            filter.clone().event_signature(right.to_vec()),
+        ))
+    } else {
+        None
+    }
+}
+
 fn exact_log_filters(targets: &[LogTarget]) -> Vec<Filter> {
+    let mut groups = BTreeMap::<_, Vec<LogTarget>>::new();
+    for target in targets {
+        groups.entry(target.indexed).or_default().push(*target);
+    }
+    groups
+        .into_iter()
+        .flat_map(|(constraints, targets)| {
+            address_signature_filters(&targets).into_iter().map(move |mut filter| {
+                for (position, value) in constraints.0.iter().enumerate() {
+                    if let Some(topic) = value {
+                        filter.topics[position + 1] = (*topic).into();
+                    }
+                }
+                filter
+            })
+        })
+        .collect()
+}
+
+fn address_signature_filters(targets: &[LogTarget]) -> Vec<Filter> {
     let mut by_address = BTreeMap::<_, Vec<_>>::new();
     let mut by_topic = BTreeMap::<_, Vec<_>>::new();
     for target in targets {
@@ -327,6 +572,77 @@ fn exact_log_filters(targets: &[LogTarget]) -> Vec<Filter> {
 
 #[async_trait]
 impl BlockSource for JsonRpcBlockSource {
+    fn rpc_endpoint(&self) -> Option<Url> {
+        self.transport.as_ref().map(RotatingHttp::url)
+    }
+
+    fn historical_dataset(
+        &self,
+        chain: Chain,
+        target: &parseon_core::Target,
+        start: u64,
+        head: u64,
+    ) -> Option<&'static str> {
+        if matches!(target, parseon_core::Target::Event(_))
+            && head.saturating_sub(start) >= crate::archive::LIVE_DEPTH
+        {
+            self.archive.as_ref().and_then(|archive| archive.dataset(chain))
+        } else {
+            None
+        }
+    }
+
+    async fn probe_event_history(
+        &self,
+        block: BlockRef,
+        target: LogTarget,
+        dataset: Option<&str>,
+    ) -> anyhow::Result<&'static str> {
+        let query = LogQuery::at_block(block, vec![target]);
+        let rpc = self.rpc_logs(query.clone(), None).await?;
+        if let Some(dataset) = dataset
+            && let Some(archive) = &self.archive
+        {
+            if let Ok(page) =
+                self.observed("logs", "sqd_probe", archive.read_page(block.chain, &query)).await
+                && page.source == dataset
+                && page.first == block
+                && page.last == block
+                && page.logs == rpc
+            {
+                return Ok("sqd-finalized-events+rpc");
+            }
+            return Ok("json-rpc-fallback");
+        }
+        Ok("json-rpc")
+    }
+
+    async fn pin_generation(&self) -> Option<OwnedRwLockReadGuard<u64>> {
+        Some(self.generation.clone().read_owned().await)
+    }
+
+    async fn block_ref(&self, chain: Chain, number: BlockNumber) -> anyhow::Result<BlockRef> {
+        self.observed("header", "single", async {
+            let block = self
+                .provider
+                .get_block_by_number(number.into())
+                .await?
+                .with_context(|| format!("block {number} not found"))?;
+            anyhow::ensure!(
+                block.header().number == number,
+                "source returned an unexpected block height"
+            );
+            Ok(BlockRef {
+                chain,
+                number,
+                hash: block.header().hash,
+                parent_hash: block.header().parent_hash,
+            })
+        })
+        .await
+        .map_err(source_request_error)
+    }
+
     async fn chain_id(&self) -> anyhow::Result<u64> {
         let _permit = self.acquire().await?;
         let started = Instant::now();
@@ -334,6 +650,9 @@ impl BlockSource for JsonRpcBlockSource {
         match result {
             Ok(chain_id) => {
                 let _cached_chain_id = self.chain_id.get_or_init(|| chain_id);
+                if let Some(transport) = &self.transport {
+                    transport.set_chain_id(chain_id);
+                }
                 self.telemetry.record_rpc(
                     chain_id,
                     "chain_id",
@@ -348,9 +667,30 @@ impl BlockSource for JsonRpcBlockSource {
     }
 
     async fn finalized_head(&self) -> anyhow::Result<BlockNumber> {
-        self.observed("finalized_head", "single", async { finalized_number(&self.provider).await })
+        let head = self
+            .observed("finalized_head", "single", async { finalized_number(&self.provider).await })
             .await
-            .map_err(source_request_error)
+            .map_err(source_request_error)?;
+        self.observed_head.store(head, Ordering::Relaxed);
+        Ok(head)
+    }
+
+    async fn finalized_ref(&self, chain: Chain) -> anyhow::Result<BlockRef> {
+        self.observed("finalized_head", "single", async {
+            let block = self
+                .provider
+                .get_block_by_number(BlockNumberOrTag::Finalized)
+                .await?
+                .context("finalized block not found")?;
+            Ok(BlockRef {
+                chain,
+                number: block.header().number,
+                hash: block.header().hash,
+                parent_hash: block.header().parent_hash,
+            })
+        })
+        .await
+        .map_err(source_request_error)
     }
 
     async fn fetch_block(&self, block_number: BlockNumber) -> anyhow::Result<SourceBlock> {
@@ -363,22 +703,56 @@ impl BlockSource for JsonRpcBlockSource {
 
     async fn fetch_execution_outcomes(
         &self,
-        block_number: BlockNumber,
+        block: BlockRef,
+        transaction_count: usize,
         transaction_hashes: &[TxHash],
     ) -> anyhow::Result<Vec<ExecutionOutcome>> {
-        self.optimized_receipts(block_number, transaction_hashes)
+        self.optimized_receipts(block, transaction_count, transaction_hashes)
             .await
             .map_err(source_request_error)
     }
 
     async fn fetch_logs(&self, query: LogQuery) -> anyhow::Result<Vec<SourceLog>> {
-        self.adaptive_logs(query).await.map_err(source_request_error)
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        if query.block().is_none()
+            && let (Some(archive), Some(chain_id)) = (&self.archive, self.chain_id.get())
+        {
+            let chain = Chain::new(*chain_id);
+            if archive.dataset(chain).is_some()
+                && self.observed_head.load(Ordering::Relaxed).saturating_sub(query.range().end())
+                    >= crate::archive::LIVE_DEPTH
+            {
+                match self.archive_logs(archive.as_ref(), chain, &query).await {
+                    Ok(logs) => return Ok(logs),
+                    Err(error) if error.is::<parseon_core::CheckpointMismatch>() => {
+                        return Err(error);
+                    }
+                    Err(_) => {}
+                }
+                tracing::warn!(
+                    chain_id,
+                    from = query.range().start(),
+                    to = query.range().end(),
+                    "SQD coverage or parity check failed; retrying range on RPC"
+                );
+            }
+        }
+        self.rpc_logs(query, None).await
     }
 
-    fn set_rpc_url(&self, rpc_url: &Url) -> anyhow::Result<()> {
+    async fn set_rpc_url(&self, rpc_url: &Url) -> anyhow::Result<()> {
         let transport =
             self.transport.as_ref().context("RPC URL rotation requires a live HTTP transport")?;
+        let mut generation = self.generation.write().await;
+        *generation = generation.checked_add(1).context("source generation exhausted")?;
         transport.set_url(rpc_url.clone());
+        *self.receipt_costs.lock() = ReceiptCosts::default();
+        for width in &self.log_widths {
+            *width.lock() = LogWidth::default();
+        }
+        self.observed_head.store(0, Ordering::Relaxed);
         self.batch_capability.store(CAPABILITY_UNKNOWN, Ordering::Relaxed);
         self.block_receipts_capability.store(CAPABILITY_UNKNOWN, Ordering::Relaxed);
         Ok(())
@@ -440,12 +814,17 @@ fn unsupported_batch(error: &anyhow::Error) -> bool {
     })
 }
 
-pub(crate) fn build(rpc_url: &Url) -> anyhow::Result<(HttpProvider, RotatingHttp)> {
+pub(crate) fn build(
+    rpc_url: &Url,
+    credit_count_header: Option<alloy::transports::http::reqwest::header::HeaderName>,
+    telemetry: Arc<dyn Telemetry>,
+) -> anyhow::Result<(HttpProvider, RotatingHttp)> {
     let client = Client::builder()
+        .redirect(alloy::transports::http::reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .context("build HTTP client")?;
-    let transport = RotatingHttp::new(client, rpc_url.clone());
+    let transport = RotatingHttp::new(client, rpc_url.clone(), credit_count_header, telemetry);
     let rpc_client = RpcClient::new(transport.clone(), transport.guess_local());
     Ok((RootProvider::<AnyNetwork>::new(rpc_client), transport))
 }
@@ -491,9 +870,10 @@ mod tests {
     fn source_with_batch_size(asserter: Asserter, batch_size: usize) -> JsonRpcBlockSource {
         JsonRpcBlockSource::with_provider(
             RootProvider::<AnyNetwork>::new(RpcClient::mocked(asserter)),
-            RpcConfig {
+            &RpcConfig {
                 request_concurrency: NonZeroUsize::new(4).expect("non-zero"),
                 batch_size: NonZeroUsize::new(batch_size).expect("non-zero"),
+                ..RpcConfig::default()
             },
             Arc::new(NoopTelemetry),
         )
@@ -530,6 +910,15 @@ mod tests {
         .expect("valid receipt fixture")
     }
 
+    fn block_ref() -> parseon_core::BlockRef {
+        parseon_core::BlockRef {
+            chain: parseon_core::Chain::new(1),
+            number: 10,
+            hash: B256::repeat_byte(9),
+            parent_hash: B256::repeat_byte(8),
+        }
+    }
+
     fn rpc_log(block_number: u64, log_index: u64) -> alloy::rpc::types::Log {
         serde_json::from_value(serde_json::json!({
             "address": format!("{:#x}", Address::ZERO),
@@ -543,6 +932,84 @@ mod tests {
             "removed": false
         }))
         .expect("valid log fixture")
+    }
+
+    struct ShortArchive;
+
+    #[async_trait::async_trait]
+    impl parseon_core::ports::source::HistoricalLogSource for ShortArchive {
+        fn dataset(&self, _: parseon_core::Chain) -> Option<&'static str> {
+            Some("fixture")
+        }
+        async fn read_page(
+            &self,
+            chain: parseon_core::Chain,
+            query: &LogQuery,
+        ) -> anyhow::Result<parseon_core::ports::source::HistoricalLogPage> {
+            let number = query.range().start();
+            let header = parseon_core::BlockRef {
+                chain,
+                number,
+                hash: B256::with_last_byte(u8::try_from(number)?),
+                parent_hash: B256::with_last_byte(u8::try_from(number - 1)?),
+            };
+            Ok(parseon_core::ports::source::HistoricalLogPage {
+                source: "fixture",
+                first: header,
+                last: header,
+                logs: Vec::new(),
+            })
+        }
+    }
+
+    fn header(number: u8, hash: u8) -> alloy::rpc::types::Block {
+        let mut block: alloy::rpc::types::Block = alloy::rpc::types::Block::default();
+        block.header.number = u64::from(number);
+        block.header.hash = B256::with_last_byte(hash);
+        block.header.parent_hash = B256::with_last_byte(number - 1);
+        block
+    }
+
+    #[tokio::test]
+    async fn archive_manifest_probe_records_the_actual_source_and_dataset() {
+        let asserter = Asserter::new();
+        let mut source = source(asserter.clone());
+        source.archive = Some(Arc::new(ShortArchive));
+        let target = LogTarget::new(Address::ZERO, B256::ZERO);
+        let mut block = block_ref();
+        block.hash = B256::with_last_byte(10);
+        block.parent_hash = B256::with_last_byte(9);
+        for (hash, strategy) in
+            [(block.hash, "sqd-finalized-events+rpc"), (B256::ZERO, "json-rpc-fallback")]
+        {
+            block.hash = hash;
+            asserter.push_success(&Vec::<alloy::rpc::types::Log>::new());
+            assert_eq!(
+                source.probe_event_history(block, target, Some("fixture")).await.unwrap(),
+                strategy
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn verifies_partial_archive_pages_then_falls_back_from_the_start_on_disagreement() {
+        let asserter = Asserter::new();
+        let mut source = source(asserter.clone());
+        source.archive = Some(Arc::new(ShortArchive));
+        source.chain_id.set(1).unwrap();
+        source.observed_head.store(1_000, Ordering::Relaxed);
+        for number in [10, 11] {
+            asserter.push_success(&header(number, number));
+            asserter.push_success(&Vec::<alloy::rpc::types::Log>::new());
+        }
+        assert!(source.fetch_logs(query(10, 11)).await.unwrap().is_empty());
+        assert!(asserter.read_q().is_empty());
+        asserter.push_success(&header(10, 10));
+        asserter.push_success(&Vec::<alloy::rpc::types::Log>::new());
+        asserter.push_success(&header(11, 99));
+        asserter.push_failure_msg("RPC fallback fixture");
+        assert!(source.fetch_logs(query(10, 11)).await.is_err());
+        assert!(asserter.read_q().is_empty());
     }
 
     #[tokio::test]
@@ -621,6 +1088,118 @@ mod tests {
         assert!(error.to_string().contains("single block 10"));
     }
 
+    #[tokio::test]
+    async fn remembers_log_width_for_subsequent_filtered_queries() {
+        let asserter = Asserter::new();
+        asserter.push_failure_msg("block range exceeds provider limit");
+        for _ in 0..4 {
+            asserter.push_success(&Vec::<alloy::rpc::types::Log>::new());
+        }
+        let source = source(asserter.clone());
+        source.adaptive_logs(query(10, 13)).await.unwrap();
+        source.adaptive_logs(query(20, 23)).await.unwrap();
+        assert!(asserter.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn partitions_dense_singletons_by_target_before_receipt_fallback() {
+        let asserter = Asserter::new();
+        asserter.push_failure_msg("too many log results");
+        asserter.push_success(&Vec::<alloy::rpc::types::Log>::new());
+        asserter.push_success(&Vec::<alloy::rpc::types::Log>::new());
+        let targets = vec![
+            LogTarget::new(Address::ZERO, B256::ZERO),
+            LogTarget::new(Address::repeat_byte(1), B256::ZERO),
+        ];
+        let source = source(asserter.clone());
+        assert!(
+            source
+                .adaptive_logs(LogQuery::new(BlockRange::single(10), targets))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(asserter.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn confirms_pinned_header_before_classifying_inconsistent_log_metadata() {
+        let pinned = block_ref();
+        for conflicting_header in [true, false] {
+            let asserter = Asserter::new();
+            let log = rpc_log(10, 0);
+            let mut observed = header(10, 3);
+            if !conflicting_header {
+                observed.header.hash = pinned.hash;
+                observed.header.parent_hash = pinned.parent_hash;
+            }
+            asserter.push_success(&vec![log]);
+            asserter.push_success(&observed);
+            let query = LogQuery::at_block(pinned, vec![LogTarget::new(Address::ZERO, B256::ZERO)]);
+            let error = source(asserter).fetch_logs(query).await.unwrap_err();
+            assert_eq!(error.is::<parseon_core::CheckpointMismatch>(), conflicting_header);
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_forked_empty_receipt_fallback_for_hash_pinned_queries() {
+        let pinned = block_ref();
+        let query = LogQuery::at_block(pinned, vec![LogTarget::new(Address::ZERO, B256::ZERO)]);
+        for agrees in [false, true] {
+            let asserter = Asserter::new();
+            let mut observed = header(10, 7);
+            if agrees {
+                observed.header.hash = pinned.hash;
+                observed.header.parent_hash = pinned.parent_hash;
+            }
+            asserter.push_failure_msg("unknown field blockHash");
+            asserter.push_success(&observed);
+            if agrees {
+                asserter.push_success(&Vec::<AnyTransactionReceipt>::new());
+            }
+            let result = source(asserter.clone()).fetch_logs(query.clone()).await;
+            if agrees {
+                assert!(result.unwrap().is_empty());
+            } else {
+                let conflict =
+                    result.unwrap_err().downcast::<parseon_core::CheckpointMismatch>().unwrap();
+                assert_eq!(
+                    (conflict.expected, conflict.observed),
+                    (pinned.hash, observed.header.hash)
+                );
+            }
+            assert!(asserter.read_q().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn recovers_dense_singletons_only_with_a_complete_matching_receipt_set() {
+        let hash = B256::repeat_byte(10);
+        let mut block = header(10, 9);
+        block.header.hash = B256::repeat_byte(9);
+        block.transactions = alloy::network::primitives::BlockTransactions::Hashes(vec![hash]);
+        let mut raw = serde_json::to_value(receipt(hash, true)).unwrap();
+        raw["logs"] = serde_json::json!([rpc_log(10, 0)]);
+        let valid: AnyTransactionReceipt = serde_json::from_value(raw.clone()).unwrap();
+        let asserter = Asserter::new();
+        asserter.push_failure_msg("too many log results");
+        asserter.push_success(&block);
+        asserter.push_success(&vec![valid]);
+        let logs = source(asserter).adaptive_logs(query(10, 10)).await.unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].transaction_hash, Some(hash));
+
+        raw["logs"][0]["logIndex"] = serde_json::json!("0x2");
+        let bad: AnyTransactionReceipt = serde_json::from_value(raw).unwrap();
+        for incomplete in [vec![], vec![bad]] {
+            let asserter = Asserter::new();
+            asserter.push_failure_msg("too many log results");
+            asserter.push_success(&block);
+            asserter.push_success(&incomplete);
+            assert!(source(asserter).adaptive_logs(query(10, 10)).await.is_err());
+        }
+    }
+
     #[test]
     fn exact_log_filters_never_create_cross_product_targets() {
         let first_address = Address::repeat_byte(1);
@@ -642,20 +1221,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn physical_transaction_count_includes_creations_and_original_indexes() {
+        let asserter = Asserter::new();
+        let mut header = serde_json::to_value(header(10, 10)).unwrap();
+        let transaction = |index: u8, to: Option<Address>| {
+            serde_json::json!({
+                "hash": B256::repeat_byte(index), "blockHash": header["hash"], "blockNumber": "0xa",
+                "transactionIndex": format!("0x{index:x}"), "type": "0x0", "to": to,
+                "from": Address::ZERO, "input": "0x", "nonce": "0x0", "value": "0x0",
+                "gas": "0x5208", "gasPrice": "0x1", "v": "0x1b", "r": "0x1", "s": "0x1"
+            })
+        };
+        header["transactions"] = serde_json::json!([
+            transaction(0, None),
+            transaction(1, Some(Address::ZERO)),
+            transaction(2, None)
+        ]);
+        asserter.push_success(&header);
+        let full = source(asserter).fetch_block(10).await.unwrap();
+        assert_eq!(full.transaction_count, 3);
+        assert_eq!(full.transactions.len(), 1);
+        assert_eq!(full.transactions[0].transaction_index, 1);
+    }
+
+    #[tokio::test]
     async fn block_receipts_are_reordered_to_match_requested_hashes() {
         let asserter = Asserter::new();
         let first = B256::repeat_byte(1);
         let second = B256::repeat_byte(2);
-        asserter.push_success(&vec![receipt(second, false), receipt(first, true)]);
+        let mut second_row = serde_json::to_value(receipt(second, false)).unwrap();
+        second_row["transactionIndex"] = serde_json::json!("0x1");
+        asserter
+            .push_success(&vec![second_row, serde_json::to_value(receipt(first, true)).unwrap()]);
         let source = source(asserter);
 
         let outcomes =
-            fetch::fetch_block_receipts(&source.provider, 10, &[first, second]).await.unwrap();
+            fetch::fetch_block_receipts(&source.provider, block_ref(), 2, &[first, second])
+                .await
+                .unwrap();
 
         assert_eq!(outcomes[0].transaction_hash, first);
         assert!(outcomes[0].succeeded);
         assert_eq!(outcomes[1].transaction_hash, second);
         assert!(!outcomes[1].succeeded);
+    }
+
+    #[tokio::test]
+    async fn wrong_branch_receipts_fail_on_every_strategy() {
+        let hashes = [B256::repeat_byte(1), B256::repeat_byte(2)];
+        let wrong_block = parseon_core::BlockRef { hash: B256::repeat_byte(7), ..block_ref() };
+        for size in 1..=3 {
+            let asserter = Asserter::new();
+            if size == 3 {
+                asserter.push_success(&vec![receipt(hashes[0], true), receipt(hashes[1], true)]);
+            } else {
+                for hash in &hashes[..size] {
+                    asserter.push_success(&receipt(*hash, true));
+                }
+            }
+            let source = source_with_batch_size(asserter, if size == 3 { 1 } else { 2 });
+            let requested = &hashes[..size.min(hashes.len())];
+            let error = source
+                .optimized_receipts(wrong_block, requested.len(), requested)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("expected block"), "{error:#}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rotation_waits_until_pinned_work_can_no_longer_publish() {
+        let source = JsonRpcBlockSource::connect(
+            &"http://localhost:8545".parse().unwrap(),
+            &RpcConfig::default(),
+            Arc::new(NoopTelemetry),
+        )
+        .unwrap();
+        let lease = source.pin_generation().await;
+        let url = "http://localhost:9545".parse().unwrap();
+        let pending = source.set_rpc_url(&url);
+        tokio::pin!(pending);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), &mut pending).await.is_err()
+        );
+        drop(lease);
+        pending.await.unwrap();
     }
 
     #[tokio::test]
@@ -667,12 +1317,38 @@ mod tests {
         }
         let source = source_with_batch_size(asserter, 2);
 
-        let outcomes = source.batched_receipts(&hashes).await.unwrap();
+        let outcomes = source.batched_receipts(block_ref(), &hashes).await.unwrap();
 
         assert_eq!(
             outcomes.iter().map(|outcome| outcome.transaction_hash).collect::<Vec<_>>(),
             hashes
         );
+    }
+
+    #[tokio::test]
+    async fn chooses_batches_for_sparse_blocks_and_whole_receipts_for_dense_blocks() {
+        let asserter = Asserter::new();
+        let source = source_with_batch_size(asserter.clone(), 2);
+        let hashes = [B256::repeat_byte(1), B256::repeat_byte(2), B256::repeat_byte(3)];
+        let receipts: Vec<_> = hashes
+            .iter()
+            .enumerate()
+            .map(|(index, hash)| {
+                let mut receipt = serde_json::to_value(receipt(*hash, true)).unwrap();
+                receipt["transactionIndex"] = serde_json::json!(format!("0x{index:x}"));
+                receipt
+            })
+            .collect();
+        for row in &receipts {
+            asserter.push_success(row);
+        }
+        source.optimized_receipts(block_ref(), 100, &hashes).await.unwrap();
+        assert_eq!(source.batch_capability.load(Ordering::Relaxed), CAPABILITY_SUPPORTED);
+        assert_eq!(source.block_receipts_capability.load(Ordering::Relaxed), CAPABILITY_UNKNOWN);
+        asserter.push_success(&receipts);
+        source.optimized_receipts(block_ref(), 3, &hashes).await.unwrap();
+        assert_eq!(source.block_receipts_capability.load(Ordering::Relaxed), CAPABILITY_SUPPORTED);
+        assert!(asserter.read_q().is_empty());
     }
 
     #[tokio::test]
@@ -685,7 +1361,7 @@ mod tests {
         }
         let source = source_with_batch_size(asserter.clone(), 2);
 
-        let outcomes = source.optimized_receipts(10, &hashes).await.unwrap();
+        let outcomes = source.optimized_receipts(block_ref(), hashes.len(), &hashes).await.unwrap();
 
         assert_eq!(outcomes.len(), hashes.len());
         assert_eq!(
@@ -706,7 +1382,7 @@ mod tests {
         }
         let source = source_with_batch_size(asserter.clone(), 2);
 
-        let outcomes = source.optimized_receipts(10, &hashes).await.unwrap();
+        let outcomes = source.optimized_receipts(block_ref(), hashes.len(), &hashes).await.unwrap();
 
         assert_eq!(
             outcomes.iter().map(|outcome| outcome.transaction_hash).collect::<Vec<_>>(),
@@ -724,7 +1400,7 @@ mod tests {
         asserter.push_success(&receipt(hashes[0], true));
         let source = source_with_batch_size(asserter.clone(), 2);
 
-        assert!(source.optimized_receipts(10, &hashes).await.is_err());
+        assert!(source.optimized_receipts(block_ref(), hashes.len(), &hashes).await.is_err());
         assert_eq!(asserter.read_q().len(), 1);
     }
 
@@ -732,14 +1408,14 @@ mod tests {
     async fn set_rpc_url_rotates_the_transport_and_resets_endpoint_capabilities() {
         let source = JsonRpcBlockSource::connect(
             &"http://localhost:8545".parse().unwrap(),
-            RpcConfig::default(),
+            &RpcConfig::default(),
             Arc::new(NoopTelemetry),
         )
         .unwrap();
         source.batch_capability.store(CAPABILITY_SUPPORTED, Ordering::Relaxed);
         source.block_receipts_capability.store(CAPABILITY_SUPPORTED, Ordering::Relaxed);
 
-        BlockSource::set_rpc_url(&source, &"http://localhost:9545".parse().unwrap()).unwrap();
+        BlockSource::set_rpc_url(&source, &"http://localhost:9545".parse().unwrap()).await.unwrap();
 
         assert_eq!(source.batch_capability.load(Ordering::Relaxed), CAPABILITY_UNKNOWN);
         assert_eq!(source.block_receipts_capability.load(Ordering::Relaxed), CAPABILITY_UNKNOWN);
@@ -750,7 +1426,9 @@ mod tests {
         let source = source(Asserter::new());
 
         assert!(
-            BlockSource::set_rpc_url(&source, &"http://localhost:9545".parse().unwrap()).is_err()
+            BlockSource::set_rpc_url(&source, &"http://localhost:9545".parse().unwrap())
+                .await
+                .is_err()
         );
     }
 

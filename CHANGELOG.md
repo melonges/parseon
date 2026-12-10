@@ -6,6 +6,15 @@ All notable changes to Parseon are documented in this file.
 
 ### Added
 
+- Inspect the positions of successfully decoded calls and events rejected by a monitor filter, and compare their identities across rebuilt revisions.
+- Record finalized coverage for every committed monitor range, including empty scans. Inspect its boundary hashes, generation and deterministic commit ID through the coverage API.
+- Deliver versioned, HMAC-signed webhooks from a transactional outbox with ordered subscription sequences, bounded retention, dead-letter inspection and administrative redrive.
+- Import individual ABI fragments or select an overload from a full JSON ABI. Decode zero-input functions, recursive tuples and arrays. Choose strict decoding or quarantine with bounded replay of the original candidate.
+- Plan and apply named manifests through the CLI or HTTP, scope ABI revisions to transaction or log positions, and compare shadow replays before publication. A paused monitor can stage a replacement manifest, accept an exact comparison and resume with the same monitor ID and delivery sequence.
+- Trial optional SQD finalized event history on Ethereum and Base with contiguous page validation, trailing overlap against RPC and fallback on disagreement or unavailable history.
+- Add authenticated management roles, origin controls, scan quotas, liveness and readiness probes, per-chain health and credential-redacted audit logs.
+- Add a four-configuration CI matrix and reproducible service-backed benchmarks for replay, failover, backup and restore, deep pagination, receiver outages and comparison with Ponder and rindexer.
+
 - Apply chain creation, enable/disable, and deletion to running workers without restarting Parseon; deletions stop the worker before removing its data.
 - Rotate a chain's RPC endpoint URL in place on the running worker via Alloy's `Http::set_url`, resetting endpoint capability probes while keeping the cached chain ID; sources that cannot rotate restart their worker instead.
 - Allow multiple monitors to target the same chain, contract, and function selector or event topic while retaining independent ranges, filters, cursors, and result storage.
@@ -14,6 +23,10 @@ All notable changes to Parseon are documented in this file.
 - Add `scripts/gen_erpc.py` to regenerate `erpc.yaml` from chainlist.org with the top N mainnet EVM chains by TVL, probe each candidate URL with `eth_getBlockByNumber(["latest", false])`, rank endpoints by chainlist.org's height-then-latency algorithm, and ship the top 5 (Ethereum, Base, BNB, Arbitrum, Ink) as explicit `networks`/`upstreams` ordered best-first with shared failsafe and state-poller defaults.
 
 ### Changed
+
+- Process verified event spans in a single transaction and continue productive catch-up immediately. Reserve near-head capacity, share compiled active monitor definitions, and bound prepared work and cache memory by bytes.
+- Adapt receipt selection to candidate density and observed cost. Report provider-supplied request credits when configured. Learn RPC log widths, split saturated target groups and reconcile oversized single-block queries against receipts. Explicit indexed-topic equalities can narrow both archive and RPC fetches.
+- Return canonical block hashes, transaction indices, generation and sender or emitter on new results. Preserve exact 256-bit range comparisons on both storage adapters.
 
 - Enable pedantic Clippy checks across the workspace and remove comments from tracked Rust sources. Generated Rust API docs now contain signatures without explanatory prose.
 - Pin the Compose eRPC image to the `0.1.1` release tag, set a 3 GiB container memory limit with `GOMEMLIMIT=2700MiB`, add `restart: unless-stopped`, and invoke `/erpc-server` explicitly so the distroless image starts correctly.
@@ -32,9 +45,17 @@ All notable changes to Parseon are documented in this file.
 
 ### Fixed
 
+- Continue catch-up under a small webhook retention limit by publishing the consecutive blocks that fit. A blocked subscription or oversized individual block holds only its own cursor.
+
+- Fence writes by storage lease, monitor generation and expected cursor. Check endpoint rotation and restart against persisted finalized identity and suspend a conflicting chain with its evidence.
+- Recover unavailable startup chains and unexpected worker exits while the management listener and healthy chains remain available. Drain work on SIGTERM.
+
 - Keep persisted chain state and live workers ordered during concurrent mutations and startup reconciliation, and reject new worker starts once supervisor shutdown begins.
 
 ### Breaking
+
+- The result endpoint returns a watermark and signed keyset cursor with each page. PostgreSQL ABI parameters use ordinal column names, and upgraded rows expose missing historical identity as null.
+- Network listeners require administrative credentials and trusted RPC origins. The local quickstart binds Parseon and the development Compose ports to loopback. Webhook deployments require a signing secret and receive version 2 envelopes.
 
 - Return `200 OK` from chain create/update and `204 No Content` from chain delete now that worker changes apply immediately, replacing the `202 Accepted` responses that signaled restart-delayed application.
 - Replace the core adapter contracts for executed transactions, per-block log requests, cache ownership, and atomic commits with ordered outcomes, exact ranged log targets, shared immutable blocks, and borrowed commits.

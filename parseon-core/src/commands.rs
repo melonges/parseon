@@ -13,8 +13,11 @@ pub struct UpdateChain {
     pub enabled: Option<bool>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct CreateMonitor {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activation: Option<crate::monitor::Activation>,
+    pub decode_policy: crate::monitor::DecodePolicy,
     pub chain_id: ChainId,
     pub address: Address,
     pub signature: String,
@@ -45,10 +48,47 @@ impl PageLimit {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ResultPosition {
+    pub block_number: u64,
+    pub index: i64,
+    pub tx_hash: crate::TxHash,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResultOperator {
+    #[default]
+    Eq,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResultFilter {
+    pub index: usize,
+    pub op: ResultOperator,
+    pub value: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ResultBounds {
+    pub from_block: Option<u64>,
+    pub to_block: Option<u64>,
+    pub field: Option<String>,
+    pub op: Option<ResultOperator>,
+    pub value: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ResultQuery {
     pub limit: PageLimit,
-    pub offset: u64,
+    pub from_block: u64,
+    pub to_block: u64,
+    pub after: Option<ResultPosition>,
+    pub filter: Option<ResultFilter>,
 }
 
 #[cfg(test)]

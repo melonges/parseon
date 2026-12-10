@@ -1,22 +1,25 @@
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::{StreamExt, stream};
 use tokio::sync::{Mutex, MutexGuard, Semaphore};
 use tokio::task::JoinHandle;
+use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 
 use super::ports::{
     BlockCacheFactory, BlockSource, BlockSourceFactory, RegisteredChain, Sink, Storage, Telemetry,
 };
-use super::status::{ChainStatus, RuntimeStatus};
+use super::status::{ChainStatus, RuntimeStatus, WorkerState};
 use super::worker::{self, WorkerConfig, WorkerDependencies};
 use super::{BlockNumber, ChainId, Url};
 
 #[derive(Debug, Clone, Copy)]
 pub struct SupervisorConfig {
+    pub max_commit_rows: NonZeroUsize,
+    pub prepared_bytes: NonZeroUsize,
     pub batch_size: NonZeroU64,
     pub poll_interval: Duration,
     pub block_concurrency: NonZeroUsize,
@@ -53,9 +56,44 @@ async fn shutdown_workers(workers: HashMap<ChainId, WorkerRuntime>) {
     }
 }
 
+const MAX_PROBES: usize = 8;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct DesiredChain {
+    registration: Arc<RegisteredChain>,
+    retry_at: Instant,
+    failures: u32,
+    probe: Arc<Semaphore>,
+}
+
+fn registry_status(registration: &RegisteredChain) -> ChainStatus {
+    if registration.enabled {
+        return ChainStatus::starting(registration.chain.id, None);
+    }
+    let status = ChainStatus::disabled(registration.chain.id);
+    if registration.suspended
+        && let Some(conflict) = &registration.last_conflict
+    {
+        status.record_suspension(conflict);
+    }
+    status
+}
+
+impl DesiredChain {
+    fn new(registration: RegisteredChain) -> Self {
+        Self {
+            registration: Arc::new(registration),
+            retry_at: Instant::now(),
+            failures: 0,
+            probe: Arc::new(Semaphore::new(1)),
+        }
+    }
+}
+
 #[derive(Default)]
 struct ControlPlane {
     closed: bool,
+    desired: HashMap<ChainId, DesiredChain>,
     workers: HashMap<ChainId, WorkerRuntime>,
 }
 
@@ -68,6 +106,8 @@ struct SupervisorShared {
     statuses: RuntimeStatus,
     telemetry: Arc<dyn Telemetry>,
     storage_writes: Arc<Semaphore>,
+    history_writes: Arc<Semaphore>,
+    probes: Semaphore,
     mutations: Mutex<()>,
     control: Mutex<ControlPlane>,
 }
@@ -78,7 +118,16 @@ pub struct SupervisorHandle {
 }
 
 impl SupervisorHandle {
-    fn new(config: SupervisorConfig, dependencies: SupervisorDependencies) -> Self {
+    fn new(
+        config: SupervisorConfig,
+        dependencies: SupervisorDependencies,
+        chains: Vec<RegisteredChain>,
+    ) -> Self {
+        let mut control = ControlPlane::default();
+        for chain in chains {
+            dependencies.statuses.replace(registry_status(&chain));
+            control.desired.insert(chain.chain.id, DesiredChain::new(chain));
+        }
         let storage_write_concurrency = config.storage_write_concurrency.get();
         Self {
             shared: Arc::new(SupervisorShared {
@@ -90,8 +139,12 @@ impl SupervisorHandle {
                 statuses: dependencies.statuses,
                 telemetry: dependencies.telemetry,
                 storage_writes: Arc::new(Semaphore::new(storage_write_concurrency)),
+                history_writes: Arc::new(Semaphore::new(
+                    storage_write_concurrency.saturating_sub(1).max(1),
+                )),
                 mutations: Mutex::new(()),
-                control: Mutex::new(ControlPlane::default()),
+                probes: Semaphore::new(MAX_PROBES),
+                control: Mutex::new(control),
             }),
         }
     }
@@ -101,56 +154,88 @@ impl SupervisorHandle {
     }
 
     pub async fn apply(&self, registered: RegisteredChain) {
+        let chain_id = registered.chain.id;
         let mut control = self.shared.control.lock().await;
         if control.closed {
             return;
         }
-        let workers = &mut control.workers;
-        let chain_id = registered.chain.id;
-        match (registered.enabled, workers.entry(chain_id)) {
-            (true, Entry::Occupied(mut entry)) => {
-                let runtime = entry.get_mut();
-                if runtime.rpc_url == registered.rpc_url {
-                    return;
-                }
-                match runtime.source.set_rpc_url(&registered.rpc_url) {
-                    Ok(()) => {
-                        runtime.rpc_url = registered.rpc_url;
-                        tracing::info!(chain_id, "worker RPC endpoint rotated");
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            chain_id,
-                            error = %error,
-                            "in-place RPC rotation failed; restarting worker"
-                        );
-                        stop_worker(entry.remove()).await;
-                        self.start_worker(workers, registered).await;
-                    }
-                }
+        let enabled = registered.enabled;
+        let suspended = self
+            .shared
+            .statuses
+            .get(chain_id)
+            .is_some_and(|s| s.worker_state == WorkerState::Suspended);
+        if enabled
+            && !suspended
+            && let Some(runtime) = control.workers.get_mut(&chain_id)
+            && !runtime.handle.is_finished()
+        {
+            if runtime.rpc_url == registered.rpc_url {
+                control.desired.insert(chain_id, DesiredChain::new(registered));
+                return;
             }
-            (true, Entry::Vacant(_)) => self.start_worker(workers, registered).await,
-            (false, entry) => {
-                if let Entry::Occupied(entry) = entry {
-                    stop_worker(entry.remove()).await;
-                }
-                self.shared.statuses.replace(ChainStatus::disabled(chain_id));
+            if matches!(
+                timeout(PROBE_TIMEOUT, runtime.source.set_rpc_url(&registered.rpc_url)).await,
+                Ok(Ok(()))
+            ) {
+                runtime.rpc_url = registered.rpc_url.clone();
+                control.desired.insert(chain_id, DesiredChain::new(registered));
+                tracing::info!(chain_id, "worker RPC endpoint rotated");
+                return;
             }
+        }
+        if let Some(runtime) = control.workers.remove(&chain_id) {
+            stop_worker(runtime).await;
+        }
+        self.shared.statuses.replace(registry_status(&registered));
+        control.desired.insert(chain_id, DesiredChain::new(registered));
+        drop(control);
+        if enabled {
+            self.reconcile_chain(chain_id).await;
         }
     }
 
     pub async fn retire(&self, chain_id: ChainId) {
         let mut control = self.shared.control.lock().await;
+        control.desired.remove(&chain_id);
         if let Some(runtime) = control.workers.remove(&chain_id) {
             stop_worker(runtime).await;
         }
         self.shared.statuses.remove(chain_id);
     }
 
+    async fn refresh_registry(&self) {
+        let _mutation = self.lock_mutations().await;
+        let Ok(Ok(chains)) =
+            timeout(PROBE_TIMEOUT, self.shared.storage.list_registered_chains()).await
+        else {
+            tracing::warn!("could not refresh chain registry");
+            return;
+        };
+        let mut current = self
+            .shared
+            .control
+            .lock()
+            .await
+            .desired
+            .iter()
+            .map(|(id, desired)| (*id, desired.registration.clone()))
+            .collect::<HashMap<_, _>>();
+        for registered in chains {
+            if current.remove(&registered.chain.id).as_deref() != Some(&registered) {
+                self.apply(registered).await;
+            }
+        }
+        for removed in current.keys() {
+            self.retire(*removed).await;
+        }
+    }
+
     pub async fn shutdown(&self) {
         let workers = {
             let mut control = self.shared.control.lock().await;
             control.closed = true;
+            control.desired.clear();
             std::mem::take(&mut control.workers)
         };
         shutdown_workers(workers).await;
@@ -159,40 +244,128 @@ impl SupervisorHandle {
     async fn prepare_source(
         &self,
         registered: &RegisteredChain,
-    ) -> Result<(Arc<dyn BlockSource>, BlockNumber), &'static str> {
+    ) -> anyhow::Result<(Arc<dyn BlockSource>, BlockNumber)> {
         let source = self
             .shared
             .source_factory
             .connect(&registered.rpc_url)
-            .map_err(|_| "RPC endpoint configuration is invalid")?;
+            .map_err(|_| anyhow::anyhow!("RPC endpoint configuration is invalid"))?;
         let probe = worker::probe_source(source.as_ref())
             .await
-            .map_err(|_| "RPC endpoint validation failed")?;
+            .map_err(|_| anyhow::anyhow!("RPC endpoint validation failed"))?;
         if probe.chain_id != registered.chain.id {
-            return Err("RPC endpoint returned a different chain ID");
+            anyhow::bail!("RPC endpoint returned a different chain ID");
+        }
+        registered
+            .anchor
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("chain requires a trusted checkpoint"))?
+            .verify(source.as_ref(), registered.chain, probe.finalized_head)
+            .await
+            .map_err(|error| {
+                error.downcast::<crate::CheckpointMismatch>().map_or_else(
+                    |_| anyhow::anyhow!("RPC endpoint failed finalized checkpoint verification"),
+                    anyhow::Error::new,
+                )
+            })?;
+        if let Some(boundary) = self.shared.storage.published_boundary(registered.chain).await? {
+            boundary.verify(source.as_ref(), probe.finalized_head).await.map_err(|error| {
+                error.downcast::<crate::CheckpointMismatch>().map_or_else(
+                    |_| {
+                        anyhow::anyhow!(
+                            "RPC endpoint failed newest published boundary verification"
+                        )
+                    },
+                    anyhow::Error::new,
+                )
+            })?;
         }
         Ok((source, probe.finalized_head))
     }
 
-    async fn start_worker(
-        &self,
-        workers: &mut HashMap<ChainId, WorkerRuntime>,
-        registered: RegisteredChain,
-    ) {
-        let chain = registered.chain;
-        let (source, finalized_head) = match self.prepare_source(&registered).await {
-            Ok(prepared) => prepared,
-            Err(message) => {
-                tracing::warn!(chain_id = chain.id, error = message, "worker start failed");
-                self.shared.statuses.replace(ChainStatus::degraded(chain.id, message));
+    async fn reconcile_chain(&self, chain_id: ChainId) {
+        let (registered, _chain_probe) = {
+            let mut control = self.shared.control.lock().await;
+            if let Some(runtime) = control.workers.get(&chain_id) {
+                if !runtime.handle.is_finished() {
+                    return;
+                }
+                control.workers.remove(&chain_id);
+                tracing::warn!(chain_id, "worker exited unexpectedly");
+            }
+            let Some(desired) = control.desired.get_mut(&chain_id) else { return };
+            if !desired.registration.enabled || desired.retry_at > Instant::now() {
                 return;
             }
+            let Ok(permit) = desired.probe.clone().try_acquire_owned() else { return };
+            (desired.registration.clone(), permit)
         };
+        let prepared = {
+            let _permit = self.shared.probes.acquire().await.expect("probe semaphore stays open");
+            timeout(PROBE_TIMEOUT, self.prepare_source(&registered))
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("RPC endpoint validation timed out")))
+        };
+        let mut control = self.shared.control.lock().await;
+        let Some(desired) = control.desired.get_mut(&chain_id) else { return };
+        if !Arc::ptr_eq(&desired.registration, &registered) {
+            return;
+        }
+        match prepared {
+            Ok((source, finalized_head)) => {
+                desired.failures = 0;
+                let runtime = self.spawn_worker(&registered, source, finalized_head);
+                control.workers.insert(chain_id, runtime);
+            }
+            Err(error) => {
+                if let Some(conflict) = error.downcast_ref::<crate::CheckpointMismatch>() {
+                    let result = timeout(
+                        PROBE_TIMEOUT,
+                        self.shared.storage.suspend_chain(
+                            *conflict,
+                            crate::ports::SuspensionFence::Endpoint(&registered.rpc_url),
+                        ),
+                    )
+                    .await;
+                    if matches!(result, Ok(Ok(true))) {
+                        let registration = Arc::make_mut(&mut desired.registration);
+                        registration.enabled = false;
+                        registration.suspended = true;
+                        registration.last_conflict = Some(*conflict);
+                        let status = ChainStatus::disabled(chain_id);
+                        status.record_suspension(conflict);
+                        self.shared.statuses.replace(status);
+                        return;
+                    }
+                }
+                let message = error.to_string();
+                let base_ms = 500_u64 << desired.failures.min(6);
+                let jitter_ms = chain_id
+                    .wrapping_mul(2_654_435_761)
+                    .wrapping_add(u64::from(desired.failures) * 157)
+                    % (base_ms / 2);
+                desired.retry_at = Instant::now() + Duration::from_millis(base_ms + jitter_ms);
+                desired.failures = desired.failures.saturating_add(1);
+                tracing::warn!(chain_id, error = message, "worker start failed");
+                self.shared.statuses.replace(ChainStatus::degraded(chain_id, message));
+            }
+        }
+    }
+
+    fn spawn_worker(
+        &self,
+        registered: &RegisteredChain,
+        source: Arc<dyn BlockSource>,
+        finalized_head: BlockNumber,
+    ) -> WorkerRuntime {
+        let chain = registered.chain;
         let status = ChainStatus::starting(chain.id, Some(finalized_head));
         self.shared.statuses.replace(status.clone());
         let cancel = CancellationToken::new();
         let handle = tokio::spawn(worker::run(
             WorkerConfig {
+                max_commit_rows: self.shared.config.max_commit_rows.get(),
+                prepared_bytes: self.shared.config.prepared_bytes.get(),
                 chain,
                 batch_size: self.shared.config.batch_size,
                 block_concurrency: self.shared.config.block_concurrency,
@@ -203,22 +376,19 @@ impl SupervisorHandle {
                 source: source.clone(),
                 cache: self.shared.cache_factory.create(),
                 storage_writes: self.shared.storage_writes.clone(),
+                history_writes: self.shared.history_writes.clone(),
                 sink: self.shared.sink.clone(),
                 telemetry: self.shared.telemetry.clone(),
             },
             status,
             cancel.clone(),
         ));
-        workers.insert(
-            chain.id,
-            WorkerRuntime { cancel, handle, rpc_url: registered.rpc_url, source },
-        );
         tracing::info!(chain_id = chain.id, "worker spawned");
+        WorkerRuntime { cancel, handle, rpc_url: registered.rpc_url.clone(), source }
     }
 }
 
 pub struct Supervisor {
-    chains: Vec<RegisteredChain>,
     handle: SupervisorHandle,
 }
 
@@ -238,7 +408,7 @@ impl Supervisor {
         chains: Vec<RegisteredChain>,
         dependencies: SupervisorDependencies,
     ) -> Self {
-        Self { chains, handle: SupervisorHandle::new(config, dependencies) }
+        Self { handle: SupervisorHandle::new(config, dependencies, chains) }
     }
 
     #[must_use]
@@ -246,21 +416,45 @@ impl Supervisor {
         self.handle.clone()
     }
 
-    pub async fn reconcile(&mut self, cancel: &CancellationToken) {
-        let _mutation = self.handle.lock_mutations().await;
-        for registered in std::mem::take(&mut self.chains) {
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => break,
-                () = self.handle.apply(registered) => {}
-            }
-        }
+    async fn reconcile(&self) {
+        let chain_ids =
+            self.handle.shared.control.lock().await.desired.keys().copied().collect::<Vec<_>>();
+        let handle = self.handle.clone();
+        stream::iter(chain_ids)
+            .for_each_concurrent(MAX_PROBES, move |id| {
+                let handle = handle.clone();
+                async move { handle.reconcile_chain(id).await }
+            })
+            .await;
     }
 
-    pub async fn run(mut self, cancel: CancellationToken) {
+    pub async fn run(self, cancel: CancellationToken) {
         tracing::info!("chain supervisor started");
-        self.reconcile(&cancel).await;
-        cancel.cancelled().await;
+        let mut timer = tokio::time::interval(Duration::from_millis(500));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut registry_timer = tokio::time::interval_at(
+            Instant::now() + Duration::from_secs(3),
+            Duration::from_secs(3),
+        );
+        registry_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let workers = async {
+            loop {
+                timer.tick().await;
+                self.reconcile().await;
+            }
+        };
+        let registry = async {
+            loop {
+                registry_timer.tick().await;
+                self.handle.refresh_registry().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {}
+            () = workers => {}
+            () = registry => {}
+        }
         self.handle.shutdown().await;
         tracing::info!("chain supervisor stopped");
     }
@@ -281,7 +475,18 @@ mod tests {
     use crate::{Chain, ChainId};
 
     fn registered(chain_id: ChainId, rpc_url: &str, enabled: bool) -> RegisteredChain {
-        RegisteredChain { chain: Chain::new(chain_id), rpc_url: url(rpc_url), enabled }
+        RegisteredChain {
+            suspended: false,
+            last_conflict: None,
+            anchor: Some(crate::ChainAnchor {
+                genesis_hash: crate::B256::ZERO,
+                checkpoint_number: 0,
+                checkpoint_hash: crate::B256::ZERO,
+            }),
+            chain: Chain::new(chain_id),
+            rpc_url: url(rpc_url),
+            enabled,
+        }
     }
 
     async fn running_worker_count(handle: &SupervisorHandle) -> usize {
@@ -426,6 +631,74 @@ mod tests {
         let snapshot = context.statuses.snapshot();
         assert_eq!(snapshot[0].worker_state, WorkerState::Degraded);
         assert_eq!(snapshot[0].last_error.as_deref(), Some("RPC endpoint validation failed"));
+    }
+
+    #[tokio::test]
+    async fn a_stalled_startup_probe_allows_other_chains_to_poll() {
+        let mut context = TestContext::new();
+        let stalled = context.stall_probe(9555);
+        let supervisor = Supervisor::new(
+            TestContext::config(),
+            vec![
+                registered(2, "http://localhost:9555", true),
+                registered(1, "http://localhost:8545", true),
+            ],
+            context.dependencies(),
+        );
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(supervisor.run(cancel.clone()));
+        stalled.wait_until_reached().await;
+        wait_for(|| {
+            context.statuses.get(1).is_some_and(|s| s.worker_state == WorkerState::Running)
+        })
+        .await;
+        assert!(context.storage.load_monitor_calls() > 0);
+        cancel.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_restores_a_worker_after_an_uncommitted_deletion() {
+        use crate::commands::CreateChain;
+        use crate::services::ChainService;
+        let context = TestContext::new();
+        let supervisor = Supervisor::new(TestContext::config(), Vec::new(), context.dependencies());
+        let service = ChainService::new(
+            context.storage.clone(),
+            Arc::new(context.sources.clone()),
+            supervisor.handle(),
+        );
+        service
+            .create(CreateChain { rpc_url: url("http://localhost:8545"), enabled: true })
+            .await
+            .unwrap();
+        context.storage.fail_next_delete.store(true, Ordering::Relaxed);
+        assert!(service.delete(1).await.is_err());
+        assert!(context.statuses.snapshot().is_empty());
+        supervisor.handle.refresh_registry().await;
+        wait_for(|| {
+            context.statuses.get(1).is_some_and(|s| s.worker_state == WorkerState::Running)
+        })
+        .await;
+        supervisor.handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn startup_retries_an_unavailable_endpoint_until_it_recovers() {
+        let context = TestContext::new().failing_probe();
+        let supervisor = Supervisor::new(
+            TestContext::config(),
+            vec![registered(1, "http://localhost:8545", true)],
+            context.dependencies(),
+        );
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(supervisor.run(cancel.clone()));
+        wait_for(|| context.statuses.snapshot()[0].worker_state == WorkerState::Degraded).await;
+        context.set_probe_failure(false);
+        wait_for(|| context.statuses.snapshot()[0].worker_state == WorkerState::Running).await;
+        assert!(context.storage.load_monitor_calls() > 0);
+        cancel.cancel();
+        task.await.unwrap();
     }
 
     #[tokio::test]

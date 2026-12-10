@@ -176,11 +176,15 @@ fn benchmark_decoding(c: &mut Criterion) {
 
 fn benchmark_sharing(c: &mut Criterion) {
     let block = Arc::new(SourceBlock {
+        transaction_count: 256,
+        hash: B256::ZERO,
+        parent_hash: B256::ZERO,
         number: 1,
         transactions: (0..=u8::MAX)
             .cycle()
             .take(1_000)
             .map(|index| BlockTransaction {
+                transaction_index: u64::from(index),
                 hash: B256::with_last_byte(index),
                 from: Address::ZERO,
                 to: Address::repeat_byte(1),

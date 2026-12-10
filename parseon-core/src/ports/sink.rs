@@ -1,121 +1,175 @@
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
 
-use crate::monitor::Monitor;
-use crate::{BlockNumber, Chain, ChainId, DecodedResult, Target};
-use alloy::primitives::{Address, TxHash};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+
+use crate::ports::BlockCommit;
+use crate::{Address, B256, BlockNumber, ChainId, DecodedResult, MonitorId, Target, TxHash, Url};
 
 pub trait Sink: Send + Sync {
-    fn enabled(&self) -> bool {
-        true
-    }
+    fn notify(&self);
+}
 
-    fn submit(&self, batch: SinkBatch);
-
-    fn shutdown(&self) {}
+#[derive(Debug, thiserror::Error)]
+#[error("webhook retention limit reached for monitor {monitor_id} at block {block_number}")]
+pub struct RetentionExceeded {
+    pub block_number: BlockNumber,
+    pub monitor_id: crate::MonitorId,
 }
 
 #[derive(Default)]
 pub struct NoopSink;
 
 impl Sink for NoopSink {
-    fn enabled(&self) -> bool {
-        false
-    }
-
-    fn submit(&self, _: SinkBatch) {}
+    fn notify(&self) {}
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Clone, Copy)]
+pub struct OutboxConfig {
+    pub destination: B256,
+    pub max_pending_bytes: i64,
+}
+
+impl OutboxConfig {
+    pub fn new(url: &Url, max_pending_bytes: i64) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            matches!(url.scheme(), "http" | "https"),
+            "webhook URL must use HTTP or HTTPS"
+        );
+        anyhow::ensure!(max_pending_bytes > 0, "webhook retention limit must be positive");
+        Ok(Self { destination: alloy::primitives::keccak256(url.as_str()), max_pending_bytes })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SinkBatch {
-    pub version: u8,
     pub chain_id: ChainId,
+    pub monitor_id: u64,
+    pub generation: i64,
     pub block_number: BlockNumber,
+    pub block_hash: B256,
     pub results: Vec<SinkResult>,
 }
 
 impl SinkBatch {
-    pub fn new(
-        chain: Chain,
-        block_number: BlockNumber,
-        monitors: &[Arc<Monitor>],
-        results: &[DecodedResult],
-    ) -> anyhow::Result<Option<Self>> {
-        if results.is_empty() {
-            return Ok(None);
+    pub fn from_commit(commit: &BlockCommit) -> anyhow::Result<Vec<Self>> {
+        let monitors = commit.monitors.iter().map(|m| (m.id, m)).collect::<HashMap<_, _>>();
+        let mut batches = BTreeMap::<(MonitorId, BlockNumber), Self>::new();
+        for row in &commit.results {
+            let (id, number, hash, params) = match row {
+                DecodedResult::Call(c) => (c.monitor_id, c.block_number, c.block_hash, &c.params),
+                DecodedResult::Event(e) => (e.monitor_id, e.block_number, e.block_hash, &e.params),
+            };
+            let monitor =
+                monitors.get(&id).ok_or_else(|| anyhow::anyhow!("unknown result monitor"))?;
+            let Some(subscription) = monitor.delivery.subscription(id) else { continue };
+            let value = match (row, monitor.target.as_ref()) {
+                (DecodedResult::Call(c), Target::Call(target)) => SinkResult::Call {
+                    tx_hash: c.transaction_hash,
+                    transaction_index: c.transaction_index,
+                    from: c.from,
+                    to: c.to,
+                    params: super::canonical_params(&target.inputs, params)?,
+                },
+                (DecodedResult::Event(e), Target::Event(target)) => SinkResult::Event {
+                    tx_hash: e.transaction_hash,
+                    transaction_index: e.transaction_index,
+                    emitter: target.address,
+                    log_index: e.log_index,
+                    params: super::canonical_params(&target.params, params)?,
+                },
+                _ => anyhow::bail!("result kind disagrees with monitor"),
+            };
+            let batch = batches.entry((id, number)).or_insert_with(|| Self {
+                chain_id: commit.chain.id,
+                monitor_id: subscription.get(),
+                generation: monitor.generation,
+                block_number: number,
+                block_hash: hash,
+                results: Vec::new(),
+            });
+            anyhow::ensure!(batch.block_hash == hash, "results from different branches");
+            batch.results.push(value);
         }
-        let results = results
-            .iter()
-            .map(|result| match result {
-                DecodedResult::Call(call) => {
-                    let monitor = monitors
-                        .iter()
-                        .find(|monitor| monitor.id == call.monitor_id)
-                        .ok_or_else(|| {
-                            anyhow::anyhow!("result references unknown monitor {}", call.monitor_id)
-                        })?;
-                    let Target::Call(target) = &monitor.target else {
-                        anyhow::bail!("call result references event monitor")
-                    };
-                    Ok(SinkResult::Call {
-                        monitor_id: call.monitor_id.get(),
-                        tx_hash: call.transaction_hash,
-                        from: call.from,
-                        to: call.to,
-                        params: super::storage::canonical_params(&target.inputs, &call.params)?,
-                    })
-                }
-                DecodedResult::Event(event) => {
-                    let monitor = monitors
-                        .iter()
-                        .find(|monitor| monitor.id == event.monitor_id)
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "result references unknown monitor {}",
-                                event.monitor_id
-                            )
-                        })?;
-                    let Target::Event(target) = &monitor.target else {
-                        anyhow::bail!("event result references call monitor")
-                    };
-                    Ok(SinkResult::Event {
-                        monitor_id: event.monitor_id.get(),
-                        tx_hash: event.transaction_hash,
-                        emitter: target.address,
-                        log_index: event.log_index,
-                        params: super::storage::canonical_params(&target.params, &event.params)?,
-                    })
-                }
-            })
-            .collect::<anyhow::Result<_>>()?;
-        Ok(Some(Self { version: 1, chain_id: chain.id, block_number, results }))
+        Ok(batches.into_values().collect())
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SinkResult {
     Call {
-        monitor_id: u64,
         tx_hash: TxHash,
+        transaction_index: u64,
         from: Address,
         to: Address,
         params: serde_json::Value,
     },
     Event {
-        monitor_id: u64,
         tx_hash: TxHash,
+        transaction_index: u64,
         emitter: Address,
         log_index: u64,
         params: serde_json::Value,
     },
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[derive(Debug, Clone)]
+pub struct Delivery {
+    pub subscription: String,
+    pub sequence: i64,
+    pub lease: i64,
+    pub attempts: i32,
+    pub payload: SinkBatch,
+}
 
-    #[test]
-    fn suppresses_empty_sink_batches() {
-        assert!(SinkBatch::new(Chain::new(1), 10, &[], &[]).unwrap().is_none());
+impl Delivery {
+    #[must_use]
+    pub fn envelope(&self) -> serde_json::Value {
+        serde_json::json!({
+            "version": 2, "operation": "apply", "delivery_id": format!("{}/{}", self.subscription, self.sequence),
+            "sequence": self.sequence, "chain_id": self.payload.chain_id, "monitor_id": self.payload.monitor_id,
+            "generation": self.payload.generation, "block_number": self.payload.block_number,
+            "block_hash": self.payload.block_hash, "results": self.payload.results
+        })
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum DeliveryOutcome {
+    Acknowledged,
+    Retry { delay_seconds: i32 },
+    Dead { status: u16 },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeadLetter {
+    pub http_status: Option<i32>,
+    pub subscription: String,
+    pub sequence: i64,
+    pub attempts: i32,
+    pub payload: SinkBatch,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct OutboxStatus {
+    pub pending_deliveries: i64,
+    pub pending_bytes: i64,
+    pub blocked_subscriptions: i64,
+    pub oldest_enqueued_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+#[async_trait]
+pub trait Outbox: Send + Sync {
+    async fn status(&self, destination: B256) -> anyhow::Result<OutboxStatus>;
+    async fn claim(&self, destination: B256) -> anyhow::Result<Option<Delivery>>;
+    async fn finish(&self, job: &Delivery, outcome: DeliveryOutcome) -> anyhow::Result<()>;
+    async fn dead_letters(&self, destination: B256, after: &str)
+    -> anyhow::Result<Vec<DeadLetter>>;
+    async fn redrive(
+        &self,
+        destination: B256,
+        subscription: &str,
+        sequence: i64,
+    ) -> anyhow::Result<bool>;
 }

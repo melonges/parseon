@@ -1,3 +1,4 @@
+use crate::exception::{DecodeException, DecodedCandidates, FilterRejection, RawCandidate};
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
@@ -28,7 +29,7 @@ struct IndexedEventLayout {
     decoder: EventDecoder,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct MonitorIndex {
     monitors: Vec<Arc<Monitor>>,
     calls: FxHashMap<(Address, Selector), FxHashMap<CallLayout, IndexedCallLayout>>,
@@ -47,7 +48,7 @@ impl MonitorIndex {
         let mut events =
             FxHashMap::<(Address, B256), FxHashMap<EventLayout, IndexedEventLayout>>::default();
         for (index, monitor) in monitors.iter().enumerate() {
-            match &monitor.target {
+            match monitor.target.as_ref() {
                 Target::Call(target) => {
                     let layout = CallLayout(
                         target.inputs.iter().map(crate::abi::AbiParam::sol_type).collect(),
@@ -95,12 +96,27 @@ impl MonitorIndex {
         Ok(Self { monitors, calls, events })
     }
 
-    pub(crate) fn monitors(&self) -> &[Arc<Monitor>] {
-        &self.monitors
+    pub(crate) fn refresh(&mut self, monitors: Vec<Monitor>) -> anyhow::Result<bool> {
+        let mut active = monitors;
+        active.retain(|monitor| monitor.enabled && !monitor.completed);
+        active.sort_unstable_by_key(|monitor| monitor.id);
+        if self
+            .monitors
+            .iter()
+            .map(|m| (m.id, m.generation))
+            .eq(active.iter().map(|m| (m.id, m.generation)))
+        {
+            for (record, fresh) in self.monitors.iter_mut().zip(active) {
+                *Arc::make_mut(record) = fresh;
+            }
+            return Ok(true);
+        }
+        *self = Self::new(active)?;
+        Ok(false)
     }
 
-    pub(crate) fn monitor(&self, index: usize) -> Option<&Arc<Monitor>> {
-        self.monitors.get(index)
+    pub(crate) fn monitors(&self) -> &[Arc<Monitor>] {
+        &self.monitors
     }
 
     fn monitor_is_planned(
@@ -114,6 +130,39 @@ impl MonitorIndex {
                 .monitors
                 .get(monitor_index)
                 .is_some_and(|monitor| monitor.needs_block(block_number))
+    }
+
+    fn active_at(
+        &self,
+        planned: &[usize],
+        block_number: BlockNumber,
+        transaction_index: u64,
+        log_index: Option<u64>,
+    ) -> impl Fn(usize) -> bool {
+        let position =
+            crate::monitor::ActivationPosition { block_number, transaction_index, log_index };
+        move |index| {
+            self.monitor_is_planned(index, block_number, planned)
+                && self.monitors[index].activation.contains(position)
+        }
+    }
+
+    fn active_event<'a>(
+        &'a self,
+        monitor_indices: &'a [usize],
+        block_number: u64,
+        log: &'a SourceLog,
+        log_index: u64,
+    ) -> impl Fn(usize) -> bool + 'a {
+        let activated =
+            self.active_at(monitor_indices, block_number, log.transaction_index, Some(log_index));
+        move |i: usize| {
+            activated(i)
+                && self.monitors[i]
+                    .filter
+                    .indexed_topics()
+                    .is_some_and(|scope| scope.matches(&log.topics))
+        }
     }
 
     pub(crate) fn has_call(
@@ -152,25 +201,54 @@ impl MonitorIndex {
     }
 }
 
+fn call_exception(
+    budget: &mut crate::worker::budget::Budget,
+    monitor: &Monitor,
+    block: &SourceBlock,
+    tx: &crate::BlockTransaction,
+    reason: String,
+) -> anyhow::Result<DecodeException> {
+    budget.take(
+        std::mem::size_of::<DecodeException>()
+            .saturating_add(tx.input.len())
+            .saturating_add(reason.len()),
+    )?;
+    Ok(DecodeException {
+        monitor_id: monitor.id.get(),
+        generation: monitor.generation,
+        decoder_version: env!("CARGO_PKG_VERSION").to_owned(),
+        reason,
+        block_number: block.number,
+        block_hash: block.hash,
+        transaction_index: tx.transaction_index,
+        transaction_hash: tx.hash,
+        raw: RawCandidate::Call { from: tx.from, to: tx.to, input: tx.input.clone() },
+    })
+}
+
 pub(crate) fn decode_calls(
+    budget: &mut crate::worker::budget::Budget,
     block: &SourceBlock,
     monitors: &MonitorIndex,
     monitor_indices: &[usize],
     candidate_indices: &[usize],
     outcomes: Vec<ExecutionOutcome>,
-) -> anyhow::Result<Vec<DecodedCall>> {
+) -> anyhow::Result<DecodedCandidates<DecodedCall>> {
     anyhow::ensure!(
         candidate_indices.len() == outcomes.len(),
         "execution outcome count does not match call candidates"
     );
     let mut calls = Vec::new();
+    let mut rejections = Vec::new();
+    let mut exceptions = Vec::new();
     for (transaction_index, outcome) in candidate_indices.iter().copied().zip(outcomes) {
         let tx = block
             .transactions
             .get(transaction_index)
             .ok_or_else(|| anyhow::anyhow!("call candidate index is outside the source block"))?;
         anyhow::ensure!(
-            outcome.transaction_hash == tx.hash,
+            outcome.transaction_hash == tx.hash
+                && outcome.transaction_index == tx.transaction_index,
             "execution outcome order does not match call candidates"
         );
         if !outcome.succeeded {
@@ -183,39 +261,32 @@ pub(crate) fn decode_calls(
         let Some(layouts) = monitors.calls.get(&(tx.to, selector)) else {
             continue;
         };
+        let active = monitors.active_at(monitor_indices, block.number, tx.transaction_index, None);
         let calldata = tx.input.get(4..).unwrap_or_default();
-        for (layout, group) in layouts {
-            if !group
-                .monitor_indices
-                .iter()
-                .any(|index| monitors.monitor_is_planned(*index, block.number, monitor_indices))
-            {
+        for group in layouts.values() {
+            if !group.monitor_indices.iter().any(|index| active(*index)) {
                 continue;
             }
             let params = match group.decoder.decode(calldata) {
                 Ok(params) => params,
                 Err(error) => {
-                    let monitor_ids = group
-                        .monitor_indices
-                        .iter()
-                        .copied()
-                        .filter(|index| {
-                            monitors.monitor_is_planned(*index, block.number, monitor_indices)
-                        })
-                        .map(|index| monitors.monitors[index].id.get())
-                        .collect::<Vec<_>>();
-                    tracing::warn!(
-                        selector = %selector,
-                        tx = %tx.hash,
-                        ?layout,
-                        ?monitor_ids,
-                        "call decode error for monitor ABI layout: {error}"
-                    );
+                    for &index in &group.monitor_indices {
+                        if !active(index) {
+                            continue;
+                        }
+                        exceptions.push(call_exception(
+                            budget,
+                            &monitors.monitors[index],
+                            block,
+                            tx,
+                            error.to_string(),
+                        )?);
+                    }
                     continue;
                 }
             };
             for monitor_index in group.monitor_indices.iter().copied() {
-                if !monitors.monitor_is_planned(monitor_index, block.number, monitor_indices) {
+                if !active(monitor_index) {
                     continue;
                 }
                 let monitor = monitors.monitors[monitor_index].as_ref();
@@ -226,7 +297,10 @@ pub(crate) fn decode_calls(
                     to: tx.to,
                     params: &params,
                 })? {
+                    budget.take(crate::worker::budget::row_bytes(&params))?;
                     calls.push(DecodedCall {
+                        block_hash: block.hash,
+                        transaction_index: tx.transaction_index,
                         monitor_id: monitor.id,
                         block_number: block.number,
                         transaction_hash: tx.hash,
@@ -234,20 +308,46 @@ pub(crate) fn decode_calls(
                         to: tx.to,
                         params: params.clone(),
                     });
+                } else {
+                    budget.take(std::mem::size_of::<FilterRejection>())?;
+                    rejections.push(FilterRejection {
+                        monitor_id: monitor.id.get(),
+                        generation: monitor.generation,
+                        block_number: block.number,
+                        block_hash: block.hash,
+                        transaction_index: tx.transaction_index,
+                        transaction_hash: tx.hash,
+                        log_index: None,
+                    });
                 }
             }
         }
     }
-    Ok(calls)
+    Ok((calls, exceptions, rejections))
+}
+
+fn finalized_position(log: &SourceLog, block_number: BlockNumber) -> anyhow::Result<(B256, u64)> {
+    anyhow::ensure!(!log.removed, "removed log returned for finalized block {block_number}");
+    anyhow::ensure!(
+        log.block_number == Some(block_number),
+        "log has missing or incorrect block number"
+    );
+    let transaction_hash =
+        log.transaction_hash.ok_or_else(|| anyhow::anyhow!("log is missing transaction hash"))?;
+    let log_index = log.log_index.ok_or_else(|| anyhow::anyhow!("log is missing log index"))?;
+    Ok((transaction_hash, log_index))
 }
 
 pub(crate) fn decode_events(
+    budget: &mut crate::worker::budget::Budget,
     block_number: BlockNumber,
     monitors: &MonitorIndex,
     monitor_indices: &[usize],
     logs: Vec<SourceLog>,
-) -> anyhow::Result<Vec<DecodedEvent>> {
+) -> anyhow::Result<DecodedCandidates<DecodedEvent>> {
     let mut events = Vec::new();
+    let mut rejections = Vec::new();
+    let mut exceptions = Vec::new();
     for log in logs {
         let Some(topic0) = log.topics.first().copied() else {
             continue;
@@ -263,48 +363,47 @@ pub(crate) fn decode_events(
         }) {
             continue;
         }
-        anyhow::ensure!(!log.removed, "removed log returned for finalized block {block_number}");
-        anyhow::ensure!(
-            log.block_number == Some(block_number),
-            "log has missing or incorrect block number"
-        );
-        let transaction_hash = log
-            .transaction_hash
-            .ok_or_else(|| anyhow::anyhow!("log is missing transaction hash"))?;
-        let log_index = log.log_index.ok_or_else(|| anyhow::anyhow!("log is missing log index"))?;
-        for (layout, group) in layouts {
-            if !group
-                .monitor_indices
-                .iter()
-                .any(|index| monitors.monitor_is_planned(*index, block_number, monitor_indices))
-            {
+        let (transaction_hash, log_index) = finalized_position(&log, block_number)?;
+        let active = monitors.active_event(monitor_indices, block_number, &log, log_index);
+        for group in layouts.values() {
+            if !group.monitor_indices.iter().any(|index| active(*index)) {
                 continue;
             }
             let params = match group.decoder.decode(&log.topics, &log.data) {
                 Ok(params) => params,
                 Err(error) => {
-                    let monitor_ids = group
-                        .monitor_indices
-                        .iter()
-                        .copied()
-                        .filter(|index| {
-                            monitors.monitor_is_planned(*index, block_number, monitor_indices)
-                        })
-                        .map(|index| monitors.monitors[index].id.get())
-                        .collect::<Vec<_>>();
-                    tracing::warn!(
-                        %topic0,
-                        tx = %transaction_hash,
-                        log_index,
-                        ?layout,
-                        ?monitor_ids,
-                        "event decode error for monitor ABI layout: {error}"
-                    );
+                    for &index in &group.monitor_indices {
+                        if !active(index) {
+                            continue;
+                        }
+                        let monitor = &monitors.monitors[index];
+                        budget.take(
+                            std::mem::size_of::<DecodeException>()
+                                .saturating_add(crate::worker::budget::log_bytes(&log))
+                                .saturating_add(error.to_string().len()),
+                        )?;
+                        exceptions.push(DecodeException {
+                            monitor_id: monitor.id.get(),
+                            generation: monitor.generation,
+                            decoder_version: env!("CARGO_PKG_VERSION").to_owned(),
+                            reason: error.to_string(),
+                            block_number,
+                            block_hash: log.block_hash,
+                            transaction_index: log.transaction_index,
+                            transaction_hash,
+                            raw: RawCandidate::Event {
+                                emitter: log.address,
+                                log_index,
+                                topics: log.topics.clone(),
+                                data: log.data.clone(),
+                            },
+                        });
+                    }
                     continue;
                 }
             };
             for monitor_index in group.monitor_indices.iter().copied() {
-                if !monitors.monitor_is_planned(monitor_index, block_number, monitor_indices) {
+                if !active(monitor_index) {
                     continue;
                 }
                 let monitor = monitors.monitors[monitor_index].as_ref();
@@ -315,18 +414,33 @@ pub(crate) fn decode_events(
                     log_index,
                     params: &params,
                 })? {
+                    budget.take(crate::worker::budget::row_bytes(&params))?;
                     events.push(DecodedEvent {
+                        block_hash: log.block_hash,
+                        transaction_index: log.transaction_index,
+                        emitter: log.address,
                         monitor_id: monitor.id,
                         block_number,
                         transaction_hash,
                         log_index,
                         params: params.clone(),
                     });
+                } else {
+                    budget.take(std::mem::size_of::<FilterRejection>())?;
+                    rejections.push(FilterRejection {
+                        monitor_id: monitor.id.get(),
+                        generation: monitor.generation,
+                        block_number,
+                        block_hash: log.block_hash,
+                        transaction_index: log.transaction_index,
+                        transaction_hash,
+                        log_index: Some(log_index),
+                    });
                 }
             }
         }
     }
-    Ok(events)
+    Ok((events, exceptions, rejections))
 }
 
 #[cfg(test)]
@@ -347,15 +461,20 @@ mod tests {
 
     fn monitor(id: u64, target: Target, cursor: Option<BlockNumber>) -> Monitor {
         Monitor {
+            activation: crate::monitor::Activation::default(),
+            delivery: crate::monitor::DeliveryRoute::Original,
             id: crate::MonitorId::new(id).unwrap(),
             chain: crate::Chain::new(1),
-            target,
+            target: target.into(),
             start_block: 10,
             end_block: Some(12),
+            decode_policy: crate::monitor::DecodePolicy::Strict,
+            generation: 0,
+            cursor_hash: None,
             cursor: Cursor(cursor),
             completed: false,
             enabled: true,
-            filter: Filter::All,
+            filter: Filter::All.into(),
         }
     }
 
@@ -363,8 +482,28 @@ mod tests {
         let expression: FilterExpression = serde_json::from_value(expression).unwrap();
         let filter = FilterDefinition::prepare(expression, &target).unwrap().1;
         let mut monitor = monitor(id, target, None);
-        monitor.filter = filter;
+        monitor.filter = filter.into();
         monitor
+    }
+
+    #[test]
+    fn reuses_decoders_and_reloads_monitor_progress() {
+        let target = Target::Call(CallTarget {
+            address: Address::ZERO,
+            selector: [0; 4].into(),
+            inputs: Vec::new(),
+        });
+        let mut record = monitor(1, target, None);
+        let mut index = MonitorIndex::default();
+        assert!(!index.refresh(vec![record.clone()]).unwrap());
+        record.cursor = Cursor(Some(11));
+        assert!(index.refresh(vec![record.clone()]).unwrap());
+        assert_eq!(index.monitors()[0].next_block(), 12);
+        record.generation += 1;
+        assert!(!index.refresh(vec![record.clone()]).unwrap());
+        record.enabled = false;
+        assert!(!index.refresh(vec![record]).unwrap());
+        assert!(index.monitors().is_empty());
     }
 
     #[test]
@@ -425,11 +564,14 @@ mod tests {
         )])
         .unwrap();
         let transaction_hash = B256::repeat_byte(9);
-        let decoded = decode_events(
+        let (decoded, _, _) = decode_events(
+            &mut crate::worker::budget::Budget::new(usize::MAX),
             10,
             &index,
             &[0],
             vec![SourceLog {
+                block_hash: B256::ZERO,
+                transaction_index: 0,
                 block_number: Some(10),
                 transaction_hash: Some(transaction_hash),
                 log_index: Some(3),
@@ -453,12 +595,15 @@ mod tests {
         let contract = address!("0000000000000000000000000000000000000001");
         let call = transferCall { to: Address::ZERO, value: U256::from(42) };
         let transaction = BlockTransaction {
+            transaction_index: 0,
             hash: B256::ZERO,
             from: Address::ZERO,
             to: contract,
             input: call.abi_encode().into(),
         };
         let monitor = Monitor {
+            activation: crate::monitor::Activation::default(),
+            delivery: crate::monitor::DeliveryRoute::Original,
             id: crate::MonitorId::new(9).unwrap(),
             chain: crate::Chain::new(1),
             target: Target::Call(CallTarget {
@@ -468,22 +613,48 @@ mod tests {
                     AbiParam::new("to", DynSolType::Address).unwrap(),
                     AbiParam::new("value", DynSolType::Uint(256)).unwrap(),
                 ],
-            }),
+            })
+            .into(),
             start_block: 1,
             end_block: None,
+            decode_policy: crate::monitor::DecodePolicy::Strict,
+            generation: 0,
+            cursor_hash: None,
             cursor: Cursor(None),
             completed: false,
             enabled: true,
-            filter: Filter::All,
+            filter: Filter::All.into(),
         };
-        let block = SourceBlock { number: 1, transactions: vec![transaction.clone()] };
+        let block = SourceBlock {
+            transaction_count: 1,
+            hash: B256::ZERO,
+            parent_hash: B256::ZERO,
+            number: 1,
+            transactions: vec![transaction.clone()],
+        };
         let outcomes = vec![
-            ExecutionOutcome { transaction_hash: transaction.hash, succeeded: false },
-            ExecutionOutcome { transaction_hash: transaction.hash, succeeded: true },
+            ExecutionOutcome {
+                transaction_index: transaction.transaction_index,
+                transaction_hash: transaction.hash,
+                succeeded: false,
+            },
+            ExecutionOutcome {
+                transaction_index: transaction.transaction_index,
+                transaction_hash: transaction.hash,
+                succeeded: true,
+            },
         ];
 
         let index = MonitorIndex::new(vec![monitor]).unwrap();
-        let decoded = decode_calls(&block, &index, &[0], &[0, 0], outcomes).unwrap();
+        let (decoded, _, _) = decode_calls(
+            &mut crate::worker::budget::Budget::new(usize::MAX),
+            &block,
+            &index,
+            &[0],
+            &[0, 0],
+            outcomes,
+        )
+        .unwrap();
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].monitor_id.get(), 9);
         assert_eq!(decoded[0].params[1], DecodedValue::Uint(U256::from(42)));
@@ -534,21 +705,36 @@ mod tests {
         assert_eq!(index.calls[&(contract, selector)].len(), 2);
 
         let transaction = BlockTransaction {
+            transaction_index: 0,
             hash: B256::repeat_byte(9),
             from: Address::ZERO,
             to: contract,
             input: call.abi_encode().into(),
         };
-        let block = SourceBlock { number: 10, transactions: vec![transaction.clone()] };
-        let decoded = decode_calls(
+        let block = SourceBlock {
+            transaction_count: 1,
+            hash: B256::ZERO,
+            parent_hash: B256::ZERO,
+            number: 10,
+            transactions: vec![transaction.clone()],
+        };
+        let (decoded, exceptions, rejections) = decode_calls(
+            &mut crate::worker::budget::Budget::new(usize::MAX),
             &block,
             &index,
             &[0, 1, 2, 3],
             &[0],
-            vec![ExecutionOutcome { transaction_hash: transaction.hash, succeeded: true }],
+            vec![ExecutionOutcome {
+                transaction_index: transaction.transaction_index,
+                transaction_hash: transaction.hash,
+                succeeded: true,
+            }],
         )
         .unwrap();
 
+        assert_eq!(rejections.len(), 1);
+        assert_eq!((rejections[0].monitor_id, rejections[0].log_index), (3, None));
+        assert_eq!(exceptions.len(), 1);
         assert_eq!(decoded.iter().map(|call| call.monitor_id.get()).collect::<Vec<_>>(), [1, 2]);
         assert_eq!(decoded[0].params[0], DecodedValue::Address(recipient));
         assert_eq!(decoded[1].params[1], DecodedValue::Uint(U256::from(42)));
@@ -572,15 +758,23 @@ mod tests {
             monitor(1, Target::Event(non_indexed("value")), None),
             monitor(2, Target::Event(non_indexed("amount")), None),
             monitor(3, Target::Event(indexed), None),
+            filtered_monitor(
+                4,
+                Target::Event(non_indexed("amount")),
+                serde_json::json!({"field":"params.amount","op":"gt","value":"42"}),
+            ),
         ])
         .unwrap();
         assert_eq!(index.events[&(address, topic0)].len(), 2);
 
-        let decoded = decode_events(
+        let (decoded, exceptions, rejections) = decode_events(
+            &mut crate::worker::budget::Budget::new(usize::MAX),
             10,
             &index,
-            &[0, 1, 2],
+            &[0, 1, 2, 3],
             vec![SourceLog {
+                block_hash: B256::ZERO,
+                transaction_index: 0,
                 block_number: Some(10),
                 transaction_hash: Some(B256::repeat_byte(9)),
                 log_index: Some(3),
@@ -592,6 +786,9 @@ mod tests {
         )
         .unwrap();
 
+        assert_eq!(rejections.len(), 1);
+        assert_eq!((rejections[0].monitor_id, rejections[0].log_index), (4, Some(3)));
+        assert_eq!(exceptions.len(), 1);
         assert_eq!(decoded.iter().map(|event| event.monitor_id.get()).collect::<Vec<_>>(), [1, 2]);
         assert_eq!(decoded[0].params, [DecodedValue::Uint(U256::from(42))]);
         assert_eq!(decoded[1].params, [DecodedValue::Uint(U256::from(42))]);
@@ -625,15 +822,20 @@ mod tests {
         ])
         .unwrap();
         let block = SourceBlock {
+            transaction_count: 2,
+            hash: B256::ZERO,
+            parent_hash: B256::ZERO,
             number: 10,
             transactions: vec![
                 BlockTransaction {
+                    transaction_index: 0,
                     hash: B256::repeat_byte(1),
                     from: Address::ZERO,
                     to: first_address,
                     input: first_selector.to_vec().into(),
                 },
                 BlockTransaction {
+                    transaction_index: 0,
                     hash: B256::repeat_byte(2),
                     from: Address::ZERO,
                     to: second_address,
@@ -645,15 +847,82 @@ mod tests {
             .transactions
             .iter()
             .map(|transaction| ExecutionOutcome {
+                transaction_index: transaction.transaction_index,
                 transaction_hash: transaction.hash,
                 succeeded: true,
             })
             .collect();
 
-        let decoded = decode_calls(&block, &index, &[1], &[0, 1], outcomes).unwrap();
+        let (decoded, _, _) = decode_calls(
+            &mut crate::worker::budget::Budget::new(usize::MAX),
+            &block,
+            &index,
+            &[1],
+            &[0, 1],
+            outcomes,
+        )
+        .unwrap();
 
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].monitor_id.get(), 2);
+    }
+
+    #[test]
+    fn replays_proxy_abi_switch_between_two_logs_in_one_transaction() {
+        let proxy = Address::repeat_byte(7);
+        let topic = alloy::primitives::keccak256(b"Amount(uint256)");
+        let revision = |id, indexed| {
+            let mut field = AbiParam::new("amount", DynSolType::Uint(256)).unwrap();
+            field.indexed = indexed;
+            monitor(
+                id,
+                Target::Event(EventTarget { address: proxy, topic0: topic, params: vec![field] }),
+                None,
+            )
+        };
+        let switch = crate::monitor::ActivationPosition {
+            block_number: 10,
+            transaction_index: 3,
+            log_index: Some(5),
+        };
+        let mut old = revision(1, false);
+        old.activation.until = Some(switch);
+        let mut new = revision(2, true);
+        new.activation.from = Some(switch);
+        let index = MonitorIndex::new(vec![old, new]).unwrap();
+        let log = |log_index, topics, data| SourceLog {
+            transaction_index: 3,
+            block_hash: B256::repeat_byte(10),
+            block_number: Some(10),
+            transaction_hash: Some(B256::repeat_byte(3)),
+            log_index: Some(log_index),
+            address: proxy,
+            topics,
+            data,
+            removed: false,
+        };
+        let old_data = U256::from(42).to_be_bytes::<32>();
+        let new_topic = U256::from(64).to_be_bytes::<32>();
+        let fixture = vec![
+            log(4, vec![topic], old_data.to_vec().into()),
+            log(5, vec![topic, new_topic.into()], crate::Bytes::default()),
+        ];
+        let (events, exceptions, _) = decode_events(
+            &mut crate::worker::budget::Budget::new(usize::MAX),
+            10,
+            &index,
+            &[0, 1],
+            fixture,
+        )
+        .unwrap();
+        assert!(exceptions.is_empty());
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| (event.monitor_id.get(), event.log_index, event.params[0].canonical()))
+                .collect::<Vec<_>>(),
+            [(1, 4, serde_json::json!("42")), (2, 5, serde_json::json!("64"))]
+        );
     }
 
     #[test]
@@ -684,6 +953,8 @@ mod tests {
         ])
         .unwrap();
         let log = |index, address, topic0| SourceLog {
+            block_hash: B256::ZERO,
+            transaction_index: 0,
             block_number: Some(10),
             transaction_hash: Some(B256::repeat_byte(index)),
             log_index: Some(u64::from(index)),
@@ -693,7 +964,8 @@ mod tests {
             removed: false,
         };
 
-        let decoded = decode_events(
+        let (decoded, _, _) = decode_events(
+            &mut crate::worker::budget::Budget::new(usize::MAX),
             10,
             &index,
             &[1],

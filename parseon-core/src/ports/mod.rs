@@ -11,9 +11,9 @@ pub use source::{
     LogTarget,
 };
 pub use storage::{
-    BlockCommit, ChainRecord, ChainRepository, ChainUpdate, IndexStorage, MonitorKind,
-    MonitorRecord, MonitorRepository, NewChain, NewMonitor, RegisteredChain, ResultRecord,
-    ResultRepository, canonical_params,
+    BlockCommit, ChainRecord, ChainRepository, ChainUpdate, DeletionImpact, DeletionTarget,
+    IndexStorage, MonitorKind, MonitorRecord, MonitorRepository, NewChain, NewMonitor,
+    RegisteredChain, ResultRecord, ResultRepository, SuspensionFence, canonical_params,
 };
 pub use telemetry::{NoopTelemetry, Telemetry};
 

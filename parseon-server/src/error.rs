@@ -9,6 +9,18 @@ use crate::api::dto::ErrorResponse;
 pub(crate) enum AppError {
     #[error("{0}")]
     BadRequest(String),
+    #[error("{0}")]
+    InvalidFilter(String),
+    #[error("{0}")]
+    StaleCursor(String),
+    #[error("block source unavailable")]
+    SourceUnavailable,
+    #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
+    Conflict(String),
+    #[error("storage unavailable")]
+    Unavailable,
     #[error(transparent)]
     Internal(anyhow::Error),
 }
@@ -21,6 +33,25 @@ impl From<JsonRejection> for AppError {
 
 impl From<anyhow::Error> for AppError {
     fn from(error: anyhow::Error) -> Self {
+        use parseon_core::ports::storage::RegistryError;
+        if let Some(page) = error.downcast_ref::<parseon_core::results::PageError>() {
+            return match page {
+                parseon_core::results::PageError::Invalid(_) => Self::BadRequest(page.to_string()),
+                parseon_core::results::PageError::Stale => Self::StaleCursor(page.to_string()),
+            };
+        }
+        if let Some(registry) = error.downcast_ref::<RegistryError>() {
+            return match registry {
+                RegistryError::NotFound(_) => Self::NotFound(registry.to_string()),
+                RegistryError::Conflict(_) => Self::Conflict(registry.to_string()),
+            };
+        }
+        if let Some(filter) = error.downcast_ref::<parseon_core::services::InvalidFilter>() {
+            return Self::InvalidFilter(filter.to_string());
+        }
+        if error.downcast_ref::<parseon_core::ports::BlockSourceRequestError>().is_some() {
+            return Self::SourceUnavailable;
+        }
         if error.downcast_ref::<parseon_core::services::InvalidCommand>().is_some() {
             Self::BadRequest(error.to_string())
         } else {
@@ -31,14 +62,32 @@ impl From<anyhow::Error> for AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        let (status, error) = match self {
-            Self::BadRequest(error) => (StatusCode::BAD_REQUEST, error),
+        let (status, code, error) = match self {
+            Self::BadRequest(error) => (StatusCode::BAD_REQUEST, "invalid_request", error),
+            Self::StaleCursor(message) => (StatusCode::CONFLICT, "stale_cursor", message),
+            Self::InvalidFilter(message) => (StatusCode::BAD_REQUEST, "invalid_filter", message),
+            Self::SourceUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "source_unavailable",
+                "block source unavailable".into(),
+            ),
+            Self::NotFound(message) => (StatusCode::NOT_FOUND, "not_found", message),
+            Self::Conflict(message) => (StatusCode::CONFLICT, "conflict", message),
+            Self::Unavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage_unavailable",
+                "storage unavailable".into(),
+            ),
             Self::Internal(error) => {
                 tracing::error!(error = %error, "request failed");
-                (StatusCode::INTERNAL_SERVER_ERROR, "internal server error".into())
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "internal server error".into(),
+                )
             }
         };
-        (status, Json(ErrorResponse { error })).into_response()
+        (status, Json(ErrorResponse { code, error })).into_response()
     }
 }
 

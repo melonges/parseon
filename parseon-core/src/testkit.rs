@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -35,23 +35,47 @@ pub(crate) async fn wait_for(mut condition: impl FnMut() -> bool) {
 }
 
 pub(crate) struct TestSource {
+    port: std::sync::atomic::AtomicU16,
+    history: Arc<Mutex<HashMap<(u16, BlockNumber), crate::B256>>>,
     chain_id: u64,
-    finalized_head: BlockNumber,
-    fail_probe: bool,
+    stalled_probe: Option<Arc<OperationPause>>,
+    finalized_head: Arc<std::sync::atomic::AtomicU64>,
+    fail_probe: Arc<AtomicBool>,
     rotation_supported: bool,
     rotations: Arc<Mutex<Vec<Url>>>,
 }
 
 #[async_trait]
 impl BlockSource for TestSource {
+    async fn block_ref(
+        &self,
+        chain: Chain,
+        number: BlockNumber,
+    ) -> anyhow::Result<crate::BlockRef> {
+        Ok(crate::BlockRef {
+            chain,
+            number,
+            hash: self
+                .history
+                .lock()
+                .get(&(self.port.load(Ordering::Relaxed), number))
+                .copied()
+                .unwrap_or_default(),
+            parent_hash: crate::B256::ZERO,
+        })
+    }
+
     async fn chain_id(&self) -> anyhow::Result<u64> {
-        anyhow::ensure!(!self.fail_probe, "probe failure");
+        if let Some(gate) = &self.stalled_probe {
+            gate.pause().await;
+        }
+        anyhow::ensure!(!self.fail_probe.load(Ordering::Relaxed), "probe failure");
         Ok(self.chain_id)
     }
 
     async fn finalized_head(&self) -> anyhow::Result<BlockNumber> {
-        anyhow::ensure!(!self.fail_probe, "probe failure");
-        Ok(self.finalized_head)
+        anyhow::ensure!(!self.fail_probe.load(Ordering::Relaxed), "probe failure");
+        Ok(self.finalized_head.load(Ordering::Relaxed))
     }
 
     async fn fetch_block(&self, _block_number: BlockNumber) -> anyhow::Result<SourceBlock> {
@@ -60,14 +84,16 @@ impl BlockSource for TestSource {
 
     async fn fetch_execution_outcomes(
         &self,
-        _block_number: BlockNumber,
+        _block: crate::BlockRef,
+        _transaction_count: usize,
         _transaction_hashes: &[TxHash],
     ) -> anyhow::Result<Vec<ExecutionOutcome>> {
         anyhow::bail!("unused in tests")
     }
 
-    fn set_rpc_url(&self, rpc_url: &Url) -> anyhow::Result<()> {
+    async fn set_rpc_url(&self, rpc_url: &Url) -> anyhow::Result<()> {
         anyhow::ensure!(self.rotation_supported, "rotation unsupported");
+        self.port.store(rpc_url.port_or_known_default().unwrap_or_default(), Ordering::Relaxed);
         self.rotations.lock().push(rpc_url.clone());
         Ok(())
     }
@@ -75,9 +101,11 @@ impl BlockSource for TestSource {
 
 #[derive(Clone)]
 pub(crate) struct TestSourceFactory {
+    pub(crate) history: Arc<Mutex<HashMap<(u16, BlockNumber), crate::B256>>>,
     chain_id: u64,
-    finalized_head: BlockNumber,
-    fail_probe: bool,
+    stalled_port: Option<(u16, Arc<OperationPause>)>,
+    finalized_head: Arc<std::sync::atomic::AtomicU64>,
+    fail_probe: Arc<AtomicBool>,
     rotation_supported: bool,
     rotations: Arc<Mutex<Vec<Url>>>,
 }
@@ -89,11 +117,21 @@ impl TestSourceFactory {
 }
 
 impl BlockSourceFactory for TestSourceFactory {
-    fn connect(&self, _rpc_url: &Url) -> anyhow::Result<Arc<dyn BlockSource>> {
+    fn connect(&self, rpc_url: &Url) -> anyhow::Result<Arc<dyn BlockSource>> {
+        let stalled_probe = self
+            .stalled_port
+            .as_ref()
+            .filter(|(port, _)| rpc_url.port() == Some(*port))
+            .map(|(_, gate)| gate.clone());
         Ok(Arc::new(TestSource {
+            port: std::sync::atomic::AtomicU16::new(
+                rpc_url.port_or_known_default().unwrap_or_default(),
+            ),
+            history: self.history.clone(),
+            stalled_probe,
             chain_id: self.chain_id,
-            finalized_head: self.finalized_head,
-            fail_probe: self.fail_probe,
+            finalized_head: self.finalized_head.clone(),
+            fail_probe: self.fail_probe.clone(),
             rotation_supported: self.rotation_supported,
             rotations: self.rotations.clone(),
         }))
@@ -102,8 +140,10 @@ impl BlockSourceFactory for TestSourceFactory {
 
 #[derive(Default)]
 pub(crate) struct TestStorage {
+    pub(crate) boundary: Mutex<Option<crate::BlockRef>>,
     chains: Mutex<HashMap<ChainId, ChainRecord>>,
     deleted: Mutex<Vec<ChainId>>,
+    pub(crate) fail_next_delete: AtomicBool,
     next_update_pause: Mutex<Option<Arc<OperationPause>>>,
     load_monitor_calls: AtomicUsize,
 }
@@ -147,6 +187,22 @@ impl TestStorage {
 
 #[async_trait]
 impl IndexStorage for TestStorage {
+    async fn published_boundary(&self, chain: Chain) -> anyhow::Result<Option<crate::BlockRef>> {
+        Ok(self.boundary.lock().filter(|row| row.chain == chain))
+    }
+    async fn acquire_writer(
+        &self,
+        _: Chain,
+        _: &str,
+        _: Option<&crate::Url>,
+    ) -> anyhow::Result<Option<i64>> {
+        Ok(Some(1))
+    }
+
+    async fn release_writer(&self, _: Chain, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     async fn load_monitors(&self, _chain: Chain) -> anyhow::Result<Vec<Monitor>> {
         self.load_monitor_calls.fetch_add(1, Ordering::Relaxed);
         Ok(Vec::new())
@@ -159,12 +215,32 @@ impl IndexStorage for TestStorage {
 
 #[async_trait]
 impl ChainRepository for TestStorage {
+    async fn suspend_chain(
+        &self,
+        conflict: crate::CheckpointMismatch,
+        _fence: crate::ports::SuspensionFence<'_>,
+    ) -> anyhow::Result<bool> {
+        let mut chains = self.chains.lock();
+        let Some(record) = chains.get_mut(&conflict.chain.id) else { return Ok(false) };
+        record.last_conflict = Some(conflict);
+        record.suspended = true;
+        record.enabled = false;
+        Ok(true)
+    }
+
+    async fn check_ready(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     async fn list_registered_chains(&self) -> anyhow::Result<Vec<RegisteredChain>> {
         Ok(self
             .chains
             .lock()
             .values()
             .map(|record| RegisteredChain {
+                suspended: record.suspended,
+                last_conflict: record.last_conflict,
+                anchor: record.anchor,
                 chain: record.chain,
                 rpc_url: record.rpc_url.clone(),
                 enabled: record.enabled,
@@ -174,6 +250,9 @@ impl ChainRepository for TestStorage {
 
     async fn create_chain(&self, chain: NewChain) -> anyhow::Result<ChainRecord> {
         let record = ChainRecord {
+            suspended: false,
+            last_conflict: None,
+            anchor: Some(chain.anchor),
             chain: chain.chain,
             rpc_url: chain.rpc_url,
             enabled: chain.enabled,
@@ -196,11 +275,15 @@ impl ChainRepository for TestStorage {
         let record = {
             let mut chains = self.chains.lock();
             let record = chains.get_mut(&chain.id).context("unknown chain")?;
+            record.anchor = record.anchor.or(update.anchor);
             if let Some(rpc_url) = update.rpc_url {
                 record.rpc_url = rpc_url;
             }
             if let Some(enabled) = update.enabled {
                 record.enabled = enabled;
+                if enabled {
+                    record.suspended = false;
+                }
             }
             record.updated_at = chrono::Utc::now();
             record.clone()
@@ -213,6 +296,10 @@ impl ChainRepository for TestStorage {
     }
 
     async fn delete_chain(&self, chain: Chain) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.fail_next_delete.swap(false, Ordering::Relaxed),
+            "test deletion failed"
+        );
         self.chains.lock().remove(&chain.id);
         self.deleted.lock().push(chain.id);
         Ok(())
@@ -221,6 +308,54 @@ impl ChainRepository for TestStorage {
 
 #[async_trait]
 impl MonitorRepository for TestStorage {
+    async fn deletion_impact(
+        &self,
+        _target: crate::ports::DeletionTarget,
+    ) -> anyhow::Result<crate::ports::DeletionImpact> {
+        anyhow::bail!("unexpected deletion impact request")
+    }
+
+    async fn coverage(
+        &self,
+        _: MonitorId,
+        _: Option<u64>,
+        _: u16,
+    ) -> anyhow::Result<Vec<crate::ports::storage::CoverageSpan>> {
+        Ok(Vec::new())
+    }
+    async fn published_revision(&self, _: MonitorId) -> anyhow::Result<Option<MonitorId>> {
+        Ok(None)
+    }
+    async fn promote_rebuild(
+        &self,
+        _: MonitorId,
+        _: &MonitorRecord,
+        _: &MonitorRecord,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("unused in tests")
+    }
+
+    async fn rejections(
+        &self,
+        _: MonitorId,
+        _: Option<[u8; 25]>,
+        _: u16,
+    ) -> anyhow::Result<Vec<crate::exception::FilterRejection>> {
+        Ok(Vec::new())
+    }
+
+    async fn exceptions(
+        &self,
+        _: MonitorId,
+        _: &str,
+        _: u16,
+    ) -> anyhow::Result<(u64, Vec<crate::exception::DecodeException>)> {
+        Ok((0, Vec::new()))
+    }
+
+    async fn get_manifest(&self, _name: &str) -> anyhow::Result<Option<MonitorRecord>> {
+        Ok(None)
+    }
     async fn count_monitors(&self) -> anyhow::Result<usize> {
         anyhow::bail!("unused in tests")
     }
@@ -252,6 +387,9 @@ impl MonitorRepository for TestStorage {
 
 #[async_trait]
 impl ResultRepository for TestStorage {
+    async fn result_token_key(&self) -> anyhow::Result<Vec<u8>> {
+        Ok(vec![0; 32])
+    }
     async fn query_results(
         &self,
         _monitor: &MonitorRecord,
@@ -264,7 +402,7 @@ impl ResultRepository for TestStorage {
 struct TestCache;
 
 impl BlockCache for TestCache {
-    fn get(&self, _chain: Chain, _block_number: BlockNumber) -> Option<Arc<SourceBlock>> {
+    fn get(&self, _block: crate::BlockRef) -> Option<Arc<SourceBlock>> {
         None
     }
 
@@ -292,9 +430,11 @@ impl TestContext {
         Self {
             storage: Arc::new(TestStorage::default()),
             sources: TestSourceFactory {
+                history: Arc::default(),
+                stalled_port: None,
                 chain_id: 1,
-                finalized_head: 100,
-                fail_probe: false,
+                finalized_head: Arc::new(100.into()),
+                fail_probe: Arc::new(AtomicBool::new(false)),
                 rotation_supported: true,
                 rotations: Arc::new(Mutex::new(Vec::new())),
             },
@@ -307,13 +447,30 @@ impl TestContext {
         self
     }
 
-    pub(crate) fn failing_probe(mut self) -> Self {
-        self.sources.fail_probe = true;
+    pub(crate) fn stall_probe(&mut self, port: u16) -> Arc<OperationPause> {
+        let gate =
+            Arc::new(OperationPause { reached: Semaphore::new(0), resume: Semaphore::new(0) });
+        self.sources.stalled_port = Some((port, gate.clone()));
+        gate
+    }
+
+    pub(crate) fn set_head(&self, head: BlockNumber) {
+        self.sources.finalized_head.store(head, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_probe_failure(&self, failed: bool) {
+        self.sources.fail_probe.store(failed, Ordering::Relaxed);
+    }
+
+    pub(crate) fn failing_probe(self) -> Self {
+        self.set_probe_failure(true);
         self
     }
 
     pub(crate) fn config() -> SupervisorConfig {
         SupervisorConfig {
+            max_commit_rows: NonZeroUsize::new(1000).unwrap(),
+            prepared_bytes: NonZeroUsize::new(64 << 20).unwrap(),
             batch_size: NonZeroU64::new(10).expect("non-zero"),
             poll_interval: Duration::from_millis(5),
             block_concurrency: NonZeroUsize::new(2).expect("non-zero"),

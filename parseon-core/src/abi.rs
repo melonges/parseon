@@ -1,3 +1,5 @@
+mod limits;
+
 use std::collections::HashSet;
 use std::str::FromStr;
 
@@ -16,7 +18,7 @@ pub struct AbiParam {
 
 impl AbiParam {
     pub fn new(name: impl Into<String>, ty: DynSolType) -> Result<Self, AbiError> {
-        ensure_supported_type(&ty)?;
+        limits::type_nodes(&ty, 0)?;
         Ok(Self { name: name.into(), ty, indexed: false })
     }
 
@@ -72,6 +74,7 @@ impl CallDecoder {
     }
 
     pub fn decode(&self, data: &[u8]) -> Result<Vec<DecodedValue>, AbiError> {
+        limits::validate(self.params.as_tuple().expect("call inputs are a tuple"), data)?;
         let decoded = self
             .params
             .abi_decode_params(data)
@@ -88,6 +91,7 @@ impl CallDecoder {
 pub struct EventDecoder {
     event: DynSolEvent,
     indexed: Box<[bool]>,
+    hashed_composites: Box<[bool]>,
 }
 
 impl EventDecoder {
@@ -105,10 +109,13 @@ impl EventDecoder {
         )
         .ok_or_else(|| AbiError::Decode("event has too many indexed parameters".into()))?;
         let indexed = params.iter().map(|param| param.indexed).collect();
-        Ok(Self { event, indexed })
+        let hashed_composites =
+            params.iter().map(|param| param.indexed && composite(&param.ty)).collect();
+        Ok(Self { event, indexed, hashed_composites })
     }
 
     pub fn decode(&self, topics: &[B256], data: &[u8]) -> Result<Vec<DecodedValue>, AbiError> {
+        limits::validate(self.event.body(), data)?;
         let decoded = self
             .event
             .decode_log_parts(topics.iter().copied(), data)
@@ -117,35 +124,43 @@ impl EventDecoder {
         let mut body_values = decoded.body.into_iter();
         self.indexed
             .iter()
-            .map(|indexed| {
-                decode_value(
-                    if *indexed { indexed_values.next() } else { body_values.next() }.ok_or_else(
-                        || AbiError::Decode("decoded parameter count mismatch".into()),
-                    )?,
-                )
+            .zip(self.hashed_composites.iter())
+            .map(|(indexed, hashed)| {
+                let value = if *indexed { indexed_values.next() } else { body_values.next() }
+                    .ok_or_else(|| AbiError::Decode("decoded parameter count mismatch".into()))?;
+                if *hashed {
+                    let DynSolValue::FixedBytes(hash, 32) = value else {
+                        return Err(AbiError::Decode("expected indexed topic hash".into()));
+                    };
+                    Ok(DecodedValue::TopicHash(hash))
+                } else {
+                    decode_value(value)
+                }
             })
             .collect()
     }
 }
 
 pub fn parse_abi_type(value: &str) -> Result<DynSolType, AbiError> {
+    limits::signature_size(value)?;
     let ty = DynSolType::from_str(value).map_err(|error| AbiError::Type(error.to_string()))?;
-    ensure_supported_type(&ty)?;
+    limits::type_nodes(&ty, 0)?;
     Ok(ty)
 }
 
-fn ensure_supported_type(ty: &DynSolType) -> Result<(), AbiError> {
-    match ty {
-        DynSolType::Bool
-        | DynSolType::Int(_)
-        | DynSolType::Uint(_)
-        | DynSolType::FixedBytes(_)
-        | DynSolType::Address
-        | DynSolType::Function
-        | DynSolType::Bytes
-        | DynSolType::String => Ok(()),
-        _ => Err(AbiError::Type(format!("composite type not supported: {ty}"))),
+#[must_use]
+pub const fn composite(ty: &DynSolType) -> bool {
+    matches!(ty, DynSolType::Tuple(_) | DynSolType::Array(_) | DynSolType::FixedArray(_, _))
+}
+
+fn check_layout(params: &[AbiParam]) -> Result<(), AbiError> {
+    let count = params.iter().try_fold(0usize, |total, param| {
+        limits::type_nodes(&param.ty, 0).map(|child| total.saturating_add(child))
+    })?;
+    if count > limits::MAX_ITEMS {
+        return Err(AbiError::Type("ABI layout exceeds the item limit".into()));
     }
+    Ok(())
 }
 
 fn method_spec(func: &Function) -> Result<MethodSpec, AbiError> {
@@ -165,17 +180,47 @@ fn method_spec(func: &Function) -> Result<MethodSpec, AbiError> {
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    if params.is_empty() {
-        return Err(AbiError::Parse("functions with no inputs are not supported".to_string()));
-    }
-
+    check_layout(&params)?;
     Ok(MethodSpec { selector: func.selector(), params })
 }
 
+pub fn canonical_abi_item(fragment: &str) -> Result<Option<String>, AbiError> {
+    limits::signature_size(fragment)?;
+    let item: AbiItem<'_> =
+        serde_json::from_str(fragment).map_err(|error| AbiError::Parse(error.to_string()))?;
+    Ok(match item {
+        AbiItem::Function(item) => Some(format!("function {}", item.signature())),
+        AbiItem::Event(item) => Some(format!("event {}", item.signature())),
+        _ => None,
+    })
+}
+
 pub fn parse_target_signature(signature: &str) -> Result<TargetSpec, AbiError> {
-    match AbiItem::parse(signature)
-        .map_err(|error| AbiError::Parse(format!("failed to parse target signature: {error}")))?
-    {
+    limits::signature_size(signature)?;
+    let signature = signature.trim();
+    let item = if signature.starts_with('{') || signature.starts_with('[') {
+        let mut json: serde_json::Value =
+            serde_json::from_str(signature).map_err(|error| AbiError::Parse(error.to_string()))?;
+        if let serde_json::Value::Array(items) = &mut json {
+            if items.len() != 1 {
+                return Err(AbiError::Parse(
+                    "select one function or event fragment from the JSON ABI".into(),
+                ));
+            }
+            json = items.pop().expect("one fragment");
+        }
+        serde_json::from_value(json).map_err(|error| AbiError::Parse(error.to_string()))?
+    } else {
+        match AbiItem::parse(signature) {
+            Ok(item) => item,
+            Err(error) => {
+                let function =
+                    Function::parse(signature).map_err(|_| AbiError::Parse(error.to_string()))?;
+                AbiItem::Function(std::borrow::Cow::Owned(function))
+            }
+        }
+    };
+    match item {
         AbiItem::Function(func) => method_spec(&func).map(TargetSpec::Call),
         AbiItem::Event(event) => event_spec(&event).map(TargetSpec::Event),
         _ => Err(AbiError::Parse(format!("invalid target signature: {signature}"))),
@@ -208,6 +253,7 @@ fn event_spec(event: &Event) -> Result<EventSpec, AbiError> {
             Ok(AbiParam::new(name, ty)?.with_indexed(param.indexed))
         })
         .collect::<Result<Vec<_>, AbiError>>()?;
+    check_layout(&params)?;
     Ok(EventSpec { topic0: event.selector(), params })
 }
 
@@ -240,7 +286,11 @@ fn decode_value(value: DynSolValue) -> Result<DecodedValue, AbiError> {
         DynSolValue::Function(value) => Ok(DecodedValue::Bytes(value.as_slice().to_vec().into())),
         DynSolValue::Uint(value, _) => Ok(DecodedValue::Uint(value)),
         DynSolValue::Int(value, _) => Ok(DecodedValue::Int(value)),
-        _ => Err(AbiError::Decode("composite types not supported at decode time".into())),
+        DynSolValue::Array(items) | DynSolValue::FixedArray(items) | DynSolValue::Tuple(items) => {
+            Ok(DecodedValue::Sequence(
+                items.into_iter().map(decode_value).collect::<Result<_, _>>()?,
+            ))
+        }
     }
 }
 
@@ -268,6 +318,78 @@ mod tests {
         };
         assert_eq!(spec.selector, transferCall::SELECTOR);
         assert!(parse_target_signature("error Unauthorized(address caller)").is_err());
+    }
+
+    #[test]
+    fn imports_json_and_canonical_zero_argument_calls() {
+        for signature in [
+            "claim()",
+            "function claim()",
+            r#"[{"type":"function","name":"claim","inputs":[],"outputs":[],"stateMutability":"nonpayable"}]"#,
+        ] {
+            let TargetSpec::Call(spec) = parse_target_signature(signature).unwrap() else {
+                panic!("call")
+            };
+            assert_eq!(spec.selector.as_slice(), &keccak256("claim()")[..4]);
+            assert_eq!(decode_calldata(&spec.params, &[]).unwrap(), Vec::new());
+        }
+    }
+
+    #[test]
+    fn decodes_router_tuples_and_transfer_batch_values() {
+        use alloy::sol_types::SolValue;
+        let json = r#"{"type":"function","name":"route","stateMutability":"payable","inputs":[{"name":"args","type":"tuple","components":[{"name":"recipient","type":"address"},{"name":"amounts","type":"uint256[2]"}]}],"outputs":[]}"#;
+        let TargetSpec::Call(spec) = parse_target_signature(json).unwrap() else { panic!("call") };
+        let recipient = alloy::primitives::Address::repeat_byte(3);
+        let amounts = [U256::MAX, U256::from(1)];
+        let encoded = ((recipient, amounts),).abi_encode_params();
+        let decoded = decode_calldata(&spec.params, &encoded).unwrap();
+        assert_eq!(
+            decoded[0].canonical(),
+            serde_json::json!([recipient, [U256::MAX.to_string(), "1"]])
+        );
+        let TargetSpec::Event(spec) = parse_target_signature("event TransferBatch(address indexed operator,address indexed from,address indexed to,uint256[] ids,uint256[] values)").unwrap() else { panic!("event") };
+        let payload = (vec![U256::MAX], vec![U256::from(7)]).abi_encode_params();
+        let decoded = decode_event(
+            &spec.params,
+            spec.topic0,
+            &[spec.topic0, B256::ZERO, B256::ZERO, B256::ZERO],
+            &payload,
+        )
+        .unwrap();
+        assert_eq!(decoded[3].canonical(), serde_json::json!([U256::MAX.to_string()]));
+        assert_eq!(decoded[4].canonical(), serde_json::json!(["7"]));
+    }
+
+    #[test]
+    fn represents_indexed_composites_as_explicit_topic_hashes() {
+        let TargetSpec::Event(spec) =
+            parse_target_signature("event Stored(uint256[2] indexed pair)").unwrap()
+        else {
+            panic!("event")
+        };
+        let hash = B256::repeat_byte(7);
+        let decoded = decode_event(&spec.params, spec.topic0, &[spec.topic0, hash], &[]).unwrap();
+        assert_eq!(decoded, vec![DecodedValue::TopicHash(hash)]);
+        assert_eq!(decoded[0].canonical(), serde_json::json!({"topic_hash": hash}));
+    }
+
+    #[test]
+    fn bounds_recursive_layouts_and_dynamic_item_counts_before_decoding() {
+        assert!(parse_target_signature("function f(uint256[100][10000] arg)").is_err());
+        assert!(
+            parse_target_signature(&format!("function f(uint256{} arg)", "[]".repeat(17))).is_err()
+        );
+        let TargetSpec::Call(spec) =
+            parse_target_signature("function take(uint256[] ids)").unwrap()
+        else {
+            panic!("call")
+        };
+        let mut malformed = vec![0_u8; 64];
+        malformed[31] = 32;
+        malformed[32..64].fill(255);
+        assert!(decode_calldata(&spec.params, &malformed).is_err());
+        assert!(decode_calldata(&spec.params, &vec![0; limits::MAX_BYTES + 1]).is_err());
     }
 
     #[test]

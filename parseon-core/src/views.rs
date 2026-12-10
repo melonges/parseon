@@ -2,11 +2,13 @@ use chrono::{DateTime, Utc};
 
 use crate::abi::AbiParam;
 use crate::filter::FilterExpression;
-use crate::ports::{ChainRecord, MonitorKind, MonitorRecord, ResultRecord};
-use crate::{Address, B256, BlockNumber, ChainId, MonitorId, Selector, Target, TxHash};
+use crate::ports::{ChainRecord, MonitorKind, MonitorRecord};
+use crate::{Address, B256, BlockNumber, ChainId, MonitorId, Selector, Target};
 
 #[derive(Debug, Clone)]
 pub struct ChainView {
+    pub last_conflict: Option<crate::CheckpointMismatch>,
+    pub anchor: Option<crate::ChainAnchor>,
     pub chain_id: ChainId,
     pub enabled: bool,
     pub created_at: DateTime<Utc>,
@@ -16,6 +18,8 @@ pub struct ChainView {
 impl From<ChainRecord> for ChainView {
     fn from(record: ChainRecord) -> Self {
         Self {
+            anchor: record.anchor,
+            last_conflict: record.last_conflict,
             chain_id: record.chain.id,
             enabled: record.enabled,
             created_at: record.created_at,
@@ -24,8 +28,35 @@ impl From<ChainRecord> for ChainView {
     }
 }
 
+#[derive(Debug, serde::Serialize)]
+pub struct HistoryProbe {
+    pub status: &'static str,
+    pub block_number: Option<u64>,
+    pub block_hash: Option<B256>,
+    pub source: Option<&'static str>,
+    pub dataset: Option<&'static str>,
+    pub checked: Option<&'static str>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct ManifestPlan {
+    pub history_probe: HistoryProbe,
+    pub name: String,
+    pub action: &'static str,
+    pub source: &'static str,
+    pub target_hash: String,
+    pub abi_hash: B256,
+    pub existing_monitor_id: Option<u64>,
+    pub start_block: u64,
+    pub finalized_head: u64,
+    pub scan_through: Option<u64>,
+    pub estimated_heights: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct MonitorView {
+    pub definition: Option<crate::ports::storage::DefinitionMetadata>,
+    pub decode_policy: crate::monitor::DecodePolicy,
     pub id: MonitorId,
     pub chain_id: ChainId,
     pub address: Address,
@@ -35,6 +66,8 @@ pub struct MonitorView {
     pub param_schema: Vec<AbiParam>,
     pub start_block: BlockNumber,
     pub end_block: Option<BlockNumber>,
+    pub generation: i64,
+    pub cursor_hash: Option<crate::B256>,
     pub cursor: Option<BlockNumber>,
     pub completed: bool,
     pub enabled: bool,
@@ -56,6 +89,7 @@ impl From<MonitorRecord> for MonitorView {
         };
         Self {
             id: record.id,
+            definition: record.definition,
             chain_id: record.chain.id,
             address,
             kind,
@@ -64,6 +98,9 @@ impl From<MonitorRecord> for MonitorView {
             param_schema,
             start_block: record.start_block,
             end_block: record.end_block,
+            decode_policy: record.decode_policy,
+            generation: record.generation,
+            cursor_hash: record.cursor_hash,
             cursor: record.cursor,
             completed: record.completed,
             enabled: record.enabled,
@@ -74,21 +111,4 @@ impl From<MonitorRecord> for MonitorView {
     }
 }
 
-#[derive(Debug, Clone)]
-pub enum MonitorResultView {
-    Call { tx_hash: TxHash, block_number: BlockNumber, params: serde_json::Value },
-    Event { tx_hash: TxHash, log_index: u64, block_number: BlockNumber, params: serde_json::Value },
-}
-
-impl From<ResultRecord> for MonitorResultView {
-    fn from(record: ResultRecord) -> Self {
-        match record {
-            ResultRecord::Call { tx_hash, block_number, params } => {
-                Self::Call { tx_hash, block_number, params }
-            }
-            ResultRecord::Event { tx_hash, log_index, block_number, params } => {
-                Self::Event { tx_hash, log_index, block_number, params }
-            }
-        }
-    }
-}
+pub use crate::ports::ResultRecord as MonitorResultView;

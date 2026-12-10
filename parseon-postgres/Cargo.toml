@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+tokio = { version = "1.52", features = ["time"] }
 parseon-core = { path = "../parseon-core" }
 alloy = { version = "2.1", default-features = false, features = ["std", "dyn-abi"] }
 anyhow = "1.0"

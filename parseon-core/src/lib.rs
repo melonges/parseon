@@ -1,9 +1,12 @@
 pub mod abi;
 pub mod commands;
+pub mod exception;
 pub mod filter;
+mod history_probe;
 pub mod monitor;
 pub mod pipeline;
 pub mod ports;
+pub mod rebuild;
 pub mod services;
 pub mod status;
 pub mod supervisor;
@@ -18,7 +21,10 @@ mod worker;
 pub mod model;
 
 pub use model::{
-    Address, B256, BlockNumber, BlockTransaction, Bytes, CallTarget, Chain, ChainId, Cursor,
-    DecodedCall, DecodedEvent, DecodedResult, DecodedValue, EventTarget, ExecutionOutcome,
-    InvalidMonitorId, MonitorId, Selector, SourceBlock, SourceLog, Target, TxHash, Url,
+    Address, B256, BlockNumber, BlockRef, BlockTransaction, Bytes, CallTarget, Chain, ChainAnchor,
+    ChainId, CheckpointMismatch, Cursor, DecodedCall, DecodedEvent, DecodedResult, DecodedValue,
+    EventTarget, ExecutionOutcome, InvalidMonitorId, MonitorId, Selector, SourceBlock, SourceLog,
+    Target, TxHash, Url,
 };
+
+pub mod results;

@@ -1,10 +1,13 @@
+pub(crate) mod access;
+#[cfg(feature = "webhook-sink")]
+mod deliveries;
 pub(crate) mod dto;
 pub(crate) mod handlers;
 pub(crate) mod openapi;
 pub(crate) mod routes;
 
-use tower_http::cors::CorsLayer;
-use tower_http::trace::TraceLayer;
+use access::Access;
+use std::sync::Arc;
 use utoipa::OpenApi;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_swagger_ui::SwaggerUi;
@@ -16,6 +19,8 @@ use parseon_core::status::RuntimeStatus;
 
 #[derive(Clone)]
 pub(crate) struct AppState {
+    #[cfg(feature = "webhook-sink")]
+    deliveries: Option<deliveries::Deliveries>,
     pub chains: ChainService,
     pub monitors: MonitorService,
     pub runtime_status: RuntimeStatus,
@@ -23,28 +28,54 @@ pub(crate) struct AppState {
 }
 
 impl AppState {
+    #[cfg(feature = "webhook-sink")]
+    pub(crate) fn with_deliveries(
+        mut self,
+        outbox: Arc<dyn parseon_core::ports::sink::Outbox>,
+        destination: parseon_core::B256,
+    ) -> Self {
+        self.deliveries = Some(deliveries::Deliveries { outbox, destination });
+        self
+    }
+
     pub(crate) fn new(
         chains: ChainService,
         monitors: MonitorService,
         runtime_status: RuntimeStatus,
         telemetry: std::sync::Arc<dyn Telemetry>,
     ) -> Self {
-        Self { chains, monitors, runtime_status, telemetry }
+        Self {
+            chains,
+            monitors,
+            runtime_status,
+            telemetry,
+            #[cfg(feature = "webhook-sink")]
+            deliveries: None,
+        }
     }
 }
 
-pub(crate) fn router(state: AppState) -> axum::Router {
-    let (router, openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())
+pub(crate) fn router(state: AppState, access: Arc<Access>) -> axum::Router {
+    let router = OpenApiRouter::with_openapi(ApiDoc::openapi())
         .merge(routes::health_routes())
         .merge(routes::chain_routes())
         .merge(routes::monitor_routes())
-        .merge(routes::filter_routes())
-        .split_for_parts();
+        .merge(routes::filter_routes());
+    #[cfg(feature = "webhook-sink")]
+    let router = router
+        .routes(utoipa_axum::routes!(deliveries::status))
+        .routes(utoipa_axum::routes!(deliveries::list))
+        .routes(utoipa_axum::routes!(deliveries::redrive));
+    let (router, mut openapi) = router.split_for_parts();
 
+    if access.authenticated() {
+        openapi::require_bearer(&mut openapi);
+    }
+    let cors = access.cors();
     router
         .merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", openapi))
-        .layer(CorsLayer::permissive())
-        .layer(TraceLayer::new_for_http())
+        .layer(axum::middleware::from_fn_with_state(access, access::authorize))
+        .layer(cors)
         .with_state(state)
 }
 
@@ -68,6 +99,10 @@ mod tests {
     use parseon_rpc::JsonRpcBlockSourceFactory;
 
     fn test_router() -> axum::Router {
+        test_router_with_access(&crate::config::ManagementConfig::default())
+    }
+
+    fn test_router_with_access(config: &crate::config::ManagementConfig) -> axum::Router {
         let pool = PgPoolOptions::new()
             .connect_lazy("postgres://postgres:postgres@localhost/parseon")
             .expect("test database URL should be valid");
@@ -81,6 +116,8 @@ mod tests {
         let telemetry = Arc::new(crate::metrics::Metrics::default());
         let supervisor = Supervisor::new(
             SupervisorConfig {
+                max_commit_rows: NonZeroUsize::new(1000).unwrap(),
+                prepared_bytes: NonZeroUsize::new(64 << 20).unwrap(),
                 batch_size: NonZeroU64::new(10).expect("non-zero"),
                 poll_interval: Duration::from_secs(1),
                 block_concurrency: NonZeroUsize::new(2).expect("non-zero"),
@@ -91,17 +128,20 @@ mod tests {
                 storage: storage.clone(),
                 sink: Arc::new(NoopSink),
                 source_factory: sources.clone(),
-                cache_factory: Arc::new(parseon_memory_cache::MemoryBlockCacheFactory::new(0)),
+                cache_factory: Arc::new(parseon_memory_cache::MemoryBlockCacheFactory::new(0, 0)),
                 statuses: statuses.clone(),
                 telemetry: telemetry.clone(),
             },
         );
-        router(AppState::new(
-            ChainService::new(storage.clone(), sources.clone(), supervisor.handle()),
-            MonitorService::new(storage, sources),
-            statuses,
-            telemetry,
-        ))
+        router(
+            AppState::new(
+                ChainService::new(storage.clone(), sources.clone(), supervisor.handle()),
+                MonitorService::new(storage, sources),
+                statuses,
+                telemetry,
+            ),
+            Arc::new(super::Access::new(config, "127.0.0.1:8080".parse().unwrap()).unwrap()),
+        )
     }
 
     #[tokio::test]
@@ -119,8 +159,17 @@ mod tests {
         let paths = document["paths"].as_object().unwrap();
 
         let expected_operations = [
-            ("/healthz", "get", &["200", "500"][..]),
+            ("/healthz", "get", &["200"][..]),
+            ("/readyz", "get", &["200", "503"][..]),
             ("/status", "get", &["200"][..]),
+            ("/chains/{chain_id}/health", "get", &["200", "404"][..]),
+            ("/chains/{chain_id}/deletion-impact", "get", &["200", "404"][..]),
+            ("/monitors/{id}/deletion-impact", "get", &["200", "404"][..]),
+            (
+                "/monitors/{id}/revisions/{revision}/results",
+                "get",
+                &["200", "400", "404", "409"][..],
+            ),
             ("/metrics", "get", &["200", "500"][..]),
             ("/chains", "get", &["200", "500"][..]),
             ("/chains", "post", &["200", "400", "500"][..]),
@@ -149,7 +198,7 @@ mod tests {
         let schemas = document["components"]["schemas"].as_object().unwrap();
         for schema in [
             "AbiParamSchema",
-            "CallMonitorResult",
+            "MonitorResults",
             "ChainRow",
             "ChainStatusRow",
             "CreateChain",
@@ -161,7 +210,7 @@ mod tests {
             "Health",
             "MonitorResult",
             "MonitorRow",
-            "EventMonitorResult",
+            "ResultWatermark",
             "Status",
             "UpdateMonitor",
             "UpdateChain",
@@ -189,7 +238,86 @@ mod tests {
             .iter()
             .map(|parameter| parameter["name"].as_str().unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(parameter_names, ["id", "limit", "offset"]);
+        assert_eq!(
+            parameter_names,
+            ["id", "limit", "cursor", "from_block", "to_block", "field", "op", "value"]
+        );
+    }
+
+    #[tokio::test]
+    async fn scopes_protect_management_operations_and_leave_probes_public() {
+        let config = crate::config::ManagementConfig {
+            admin_token: Some("a".repeat(32)),
+            operator_token: Some("o".repeat(32)),
+            reader_token: Some("r".repeat(32)),
+            ..Default::default()
+        };
+        let app = test_router_with_access(&config);
+        for (method, path, token, status) in [
+            ("GET", "/healthz", None, StatusCode::OK),
+            ("GET", "/status", None, StatusCode::UNAUTHORIZED),
+            ("GET", "/status", Some('x'), StatusCode::UNAUTHORIZED),
+            ("GET", "/status", Some('r'), StatusCode::OK),
+            ("POST", "/monitors", Some('r'), StatusCode::FORBIDDEN),
+            ("POST", "/monitors", Some('o'), StatusCode::BAD_REQUEST),
+            ("PATCH", "/monitors/1", Some('o'), StatusCode::BAD_REQUEST),
+            ("POST", "/chains", Some('o'), StatusCode::FORBIDDEN),
+            ("DELETE", "/monitors/0", Some('o'), StatusCode::FORBIDDEN),
+            ("DELETE", "/monitors/0", Some('a'), StatusCode::BAD_REQUEST),
+            ("POST", "/filters/preview", Some('r'), StatusCode::BAD_REQUEST),
+        ] {
+            let mut request = Request::builder().method(method).uri(path);
+            if let Some(token) = token {
+                request = request.header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", token.to_string().repeat(32)),
+                );
+            }
+            let response = app.clone().oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), status, "{method} {path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_local_requests_require_local_authority() {
+        let app = test_router();
+        let request = Request::builder()
+            .uri("/status")
+            .header(header::HOST, "console.example:8080")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(request).await.unwrap().status(), StatusCode::FORBIDDEN);
+        let request = Request::builder()
+            .uri("/status")
+            .header(header::HOST, "localhost:8080")
+            .header(header::ORIGIN, "https://other.example")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.oneshot(request).await.unwrap().status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn cors_grants_only_configured_origins() {
+        let app = test_router_with_access(&crate::config::ManagementConfig {
+            cors_origins: vec!["https://console.example".into()],
+            ..Default::default()
+        });
+        for (origin, granted) in
+            [("https://console.example", true), ("https://other.example", false)]
+        {
+            let request = Request::builder()
+                .method("OPTIONS")
+                .uri("/monitors")
+                .header(header::ORIGIN, origin)
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(
+                response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_some(),
+                granted
+            );
+        }
     }
 
     #[tokio::test]

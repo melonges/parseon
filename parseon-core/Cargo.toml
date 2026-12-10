@@ -11,11 +11,14 @@ categories = ["cryptography::cryptocurrencies", "data-structures"]
 workspace = true
 
 [dependencies]
+base64 = "0.22"
+hmac = "0.12"
+sha2 = "0.10"
 alloy = { version = "2.1", default-features = false, features = ["std", "dyn-abi", "json-abi", "sol-types"] }
 anyhow = "1.0"
 arc-swap = "1.7"
 async-trait = "0.1"
-chrono = "0.4"
+chrono = { version = "0.4", features = ["serde"] }
 futures-util = "0.3"
 parking_lot = "0.12"
 rustc-hash = "2.0"
@@ -26,6 +29,7 @@ tokio-util = { version = "0.7", features = ["rt"] }
 tracing = "0.1"
 thiserror = "2.0"
 url.workspace = true
+uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 criterion = { version = "0.7", features = ["async_tokio"] }

@@ -7,7 +7,8 @@ pub use url::Url;
 
 use crate::abi::AbiParam;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
 pub struct Chain {
     pub id: ChainId,
 }
@@ -81,30 +82,90 @@ pub enum DecodedValue {
     Address(Address),
     String(String),
     Bytes(Bytes),
+    Sequence(Vec<DecodedValue>),
+    TopicHash(B256),
+}
+
+impl DecodedValue {
+    #[must_use]
+    pub fn canonical(&self) -> serde_json::Value {
+        match self {
+            Self::Uint(value) => serde_json::Value::String(value.to_string()),
+            Self::Int(value) => serde_json::Value::String(value.to_string()),
+            Self::Bool(value) => serde_json::Value::Bool(*value),
+            Self::Address(value) => serde_json::Value::String(format!("{value:#x}")),
+            Self::String(value) => serde_json::Value::String(value.clone()),
+            Self::Bytes(value) => serde_json::Value::String(alloy::hex::encode_prefixed(value)),
+            Self::Sequence(values) => {
+                serde_json::Value::Array(values.iter().map(Self::canonical).collect())
+            }
+            Self::TopicHash(hash) => serde_json::json!({ "topic_hash": hash }),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct BlockTransaction {
+    pub transaction_index: u64,
     pub hash: B256,
     pub from: Address,
     pub to: Address,
     pub input: Bytes,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct BlockRef {
+    pub chain: Chain,
+    pub number: BlockNumber,
+    pub hash: B256,
+    pub parent_hash: B256,
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error,
+)]
+#[error("finalized hash conflict at block {number}: expected {expected}, observed {observed}")]
+pub struct CheckpointMismatch {
+    pub chain: Chain,
+    pub number: BlockNumber,
+    pub expected: B256,
+    pub observed: B256,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChainAnchor {
+    pub genesis_hash: B256,
+    pub checkpoint_number: BlockNumber,
+    pub checkpoint_hash: B256,
+}
+
 #[derive(Debug, Clone)]
 pub struct SourceBlock {
+    pub transaction_count: usize,
+    pub hash: B256,
+    pub parent_hash: B256,
     pub number: BlockNumber,
     pub transactions: Vec<BlockTransaction>,
 }
 
+impl SourceBlock {
+    #[must_use]
+    pub const fn block_ref(&self, chain: Chain) -> BlockRef {
+        BlockRef { chain, number: self.number, hash: self.hash, parent_hash: self.parent_hash }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ExecutionOutcome {
+    pub transaction_index: u64,
     pub transaction_hash: TxHash,
     pub succeeded: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct DecodedCall {
+    pub block_hash: B256,
+    pub transaction_index: u64,
     pub monitor_id: MonitorId,
     pub block_number: BlockNumber,
     pub transaction_hash: TxHash,
@@ -113,8 +174,10 @@ pub struct DecodedCall {
     pub params: Vec<DecodedValue>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceLog {
+    pub transaction_index: u64,
+    pub block_hash: B256,
     pub block_number: Option<BlockNumber>,
     pub transaction_hash: Option<B256>,
     pub log_index: Option<u64>,
@@ -126,6 +189,9 @@ pub struct SourceLog {
 
 #[derive(Debug, Clone)]
 pub struct DecodedEvent {
+    pub emitter: Address,
+    pub block_hash: B256,
+    pub transaction_index: u64,
     pub monitor_id: MonitorId,
     pub block_number: BlockNumber,
     pub transaction_hash: B256,

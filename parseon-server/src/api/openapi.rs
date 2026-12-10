@@ -15,3 +15,17 @@ use utoipa::OpenApi;
     )
 )]
 pub(crate) struct ApiDoc;
+
+pub(crate) fn require_bearer(doc: &mut utoipa::openapi::OpenApi) {
+    use utoipa::openapi::security::{Http, HttpAuthScheme, SecurityRequirement, SecurityScheme};
+
+    doc.components
+        .get_or_insert_with(Default::default)
+        .add_security_scheme("bearer", SecurityScheme::Http(Http::new(HttpAuthScheme::Bearer)));
+    doc.security = Some(vec![SecurityRequirement::new("bearer", Vec::<String>::new())]);
+    for path in ["/healthz", "/readyz"] {
+        if let Some(operation) = doc.paths.paths.get_mut(path).and_then(|path| path.get.as_mut()) {
+            operation.security = Some(Vec::new());
+        }
+    }
+}

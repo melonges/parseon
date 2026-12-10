@@ -3,6 +3,13 @@ use std::time::Duration;
 use crate::{BlockNumber, ChainId};
 
 pub trait Telemetry: Send + Sync {
+    fn rpc_credits(&self, _chain: ChainId, _units: u64, _reported_responses: u64) {}
+    fn rpc_sent(&self, _chain: ChainId, _elements: usize, _json_bytes: usize) {}
+    fn rpc_received(&self, _chain: ChainId, _json_bytes: usize) {}
+    fn rpc_wait(&self, _chain: ChainId, _reason: &'static str, _elapsed: Duration) {}
+
+    fn record_monitor_index(&self, _chain: ChainId, _reused: bool) {}
+
     fn record_rpc(
         &self,
         chain_id: ChainId,
@@ -15,6 +22,7 @@ pub trait Telemetry: Send + Sync {
     fn record_commit(
         &self,
         chain_id: ChainId,
+        heights: u64,
         calls: u64,
         events: u64,
         outcome: &'static str,
@@ -39,7 +47,7 @@ impl Telemetry for NoopTelemetry {
     ) {
     }
     fn record_cache(&self, _: ChainId, _: bool) {}
-    fn record_commit(&self, _: ChainId, _: u64, _: u64, _: &'static str, _: Duration) {}
+    fn record_commit(&self, _: ChainId, _: u64, _: u64, _: u64, _: &'static str, _: Duration) {}
     fn set_worker_lag(&self, _: ChainId, _: BlockNumber) {}
     fn adjust_in_flight(&self, _: ChainId, _: &'static str, _: i64) {}
     fn render(&self) -> anyhow::Result<String> {

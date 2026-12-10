@@ -26,7 +26,27 @@ pub(crate) struct UpdateChain {
 }
 
 #[derive(Debug, Serialize, ToSchema)]
+pub(crate) struct ChainAnchorRow {
+    #[schema(value_type = String, pattern = "^0x[0-9a-fA-F]{64}$")]
+    pub genesis_hash: B256,
+    pub checkpoint_number: u64,
+    #[schema(value_type = String, pattern = "^0x[0-9a-fA-F]{64}$")]
+    pub checkpoint_hash: B256,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub(crate) struct ChainConflictRow {
+    pub number: u64,
+    #[schema(value_type = String, pattern = "^0x[0-9a-fA-F]{64}$")]
+    pub expected: B256,
+    #[schema(value_type = String, pattern = "^0x[0-9a-fA-F]{64}$")]
+    pub observed: B256,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
 pub(crate) struct ChainRow {
+    pub last_conflict: Option<ChainConflictRow>,
+    pub anchor: Option<ChainAnchorRow>,
     pub chain_id: u64,
     pub enabled: bool,
     pub created_at: DateTime<Utc>,
@@ -36,6 +56,16 @@ pub(crate) struct ChainRow {
 impl From<ChainView> for ChainRow {
     fn from(record: ChainView) -> Self {
         Self {
+            last_conflict: record.last_conflict.map(|conflict| ChainConflictRow {
+                number: conflict.number,
+                expected: conflict.expected,
+                observed: conflict.observed,
+            }),
+            anchor: record.anchor.map(|anchor| ChainAnchorRow {
+                genesis_hash: anchor.genesis_hash,
+                checkpoint_number: anchor.checkpoint_number,
+                checkpoint_hash: anchor.checkpoint_hash,
+            }),
             chain_id: record.chain_id,
             enabled: record.enabled,
             created_at: record.created_at,
@@ -47,9 +77,15 @@ impl From<ChainView> for ChainRow {
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CreateMonitor {
+    #[schema(schema_with = activation_schema)]
+    pub activation: Option<parseon_core::monitor::Activation>,
+    #[serde(default)]
+    #[schema(value_type = String, default = "strict")]
+    pub decode_policy: parseon_core::monitor::DecodePolicy,
     pub chain_id: u64,
     #[schema(value_type = String, pattern = "^0x[0-9a-fA-F]{40}$")]
     pub address: Address,
+    #[serde(deserialize_with = "signature_input")]
     #[schema(schema_with = signature_schema)]
     pub signature: String,
     #[schema(schema_with = start_block_schema)]
@@ -61,6 +97,64 @@ pub(crate) struct CreateMonitor {
     pub filter: Option<FilterExpression>,
 }
 
+impl From<CreateMonitor> for parseon_core::commands::CreateMonitor {
+    fn from(body: CreateMonitor) -> Self {
+        Self {
+            activation: body.activation,
+            decode_policy: body.decode_policy,
+            chain_id: body.chain_id,
+            address: body.address,
+            signature: body.signature,
+            start_block: body.start_block,
+            end_block: body.end_block,
+            filter: body.filter,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Manifest {
+    pub version: u16,
+    pub name: String,
+    pub monitor: CreateMonitor,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub(crate) struct ManifestPlan {
+    #[schema(schema_with = history_probe_schema)]
+    pub history_probe: parseon_core::views::HistoryProbe,
+    pub name: String,
+    pub action: &'static str,
+    pub source: &'static str,
+    pub target_hash: String,
+    #[schema(value_type = String)]
+    pub abi_hash: B256,
+    pub existing_monitor_id: Option<u64>,
+    pub start_block: u64,
+    pub finalized_head: u64,
+    pub scan_through: Option<u64>,
+    pub estimated_heights: u64,
+}
+
+impl From<parseon_core::views::ManifestPlan> for ManifestPlan {
+    fn from(plan: parseon_core::views::ManifestPlan) -> Self {
+        Self {
+            name: plan.name,
+            history_probe: plan.history_probe,
+            action: plan.action,
+            source: plan.source,
+            target_hash: plan.target_hash,
+            abi_hash: plan.abi_hash,
+            existing_monitor_id: plan.existing_monitor_id,
+            start_block: plan.start_block,
+            finalized_head: plan.finalized_head,
+            scan_through: plan.scan_through,
+            estimated_heights: plan.estimated_heights,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct UpdateMonitor {
@@ -68,8 +162,81 @@ pub(crate) struct UpdateMonitor {
     pub enabled: bool,
 }
 
-fn signature_schema() -> utoipa::openapi::ObjectBuilder {
-    utoipa::schema!(String).description(Some("Human-readable function or event signature, e.g. `function transfer(address to,\nuint256 value)` or `event Transfer(address indexed from, address indexed to, uint256 value)`."))
+fn activation_schema() -> utoipa::openapi::ObjectBuilder {
+    use utoipa::openapi::ObjectBuilder;
+    let position = || {
+        ObjectBuilder::new()
+            .property("block_number", utoipa::schema!(u64))
+            .required("block_number")
+            .property("transaction_index", utoipa::schema!(u64))
+            .required("transaction_index")
+            .property("log_index", utoipa::schema!(Option<u64>))
+    };
+    ObjectBuilder::new()
+        .property("from", position())
+        .property("until", position())
+        .description(Some("Immutable ABI activation from the inclusive start position to the exclusive end position. Omit log_index for a transaction boundary."))
+}
+
+fn history_probe_schema() -> utoipa::openapi::ObjectBuilder {
+    utoipa::openapi::ObjectBuilder::new()
+        .property("status", utoipa::schema!(String)).required("status")
+        .property("block_number", utoipa::schema!(Option<u64>))
+        .property("block_hash", utoipa::schema!(Option<String>))
+        .property("dataset", utoipa::schema!(Option<String>))
+        .property("source", utoipa::schema!(Option<String>))
+        .property("checked", utoipa::schema!(Option<String>))
+        .description(Some("Read-only first pending finalized height sample. Coverage of the rest of the interval remains unverified."))
+}
+
+fn signature_input<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    use serde::de::Error;
+    use serde_json::value::RawValue;
+
+    #[derive(Deserialize)]
+    struct Selection<'a> {
+        #[serde(borrow)]
+        abi: Option<Vec<&'a RawValue>>,
+        item: Option<String>,
+    }
+    let raw = Box::<RawValue>::deserialize(deserializer)?;
+    let text = raw.get();
+    if text.starts_with('"') {
+        return serde_json::from_str(text).map_err(D::Error::custom);
+    }
+    if text.starts_with('{') {
+        let selection: Selection<'_> = serde_json::from_str(text).map_err(D::Error::custom)?;
+        if let Some(items) = selection.abi {
+            let item = selection
+                .item
+                .ok_or_else(|| D::Error::custom("provide item with the ABI array"))?;
+            let mut selected = None;
+            for entry in items {
+                if parseon_core::abi::canonical_abi_item(entry.get())
+                    .map_err(D::Error::custom)?
+                    .as_ref()
+                    == Some(&item)
+                {
+                    if selected.is_some() {
+                        return Err(D::Error::custom("ambiguous ABI item"));
+                    }
+                    selected = Some(entry.get());
+                }
+            }
+            return selected
+                .map(str::to_owned)
+                .ok_or_else(|| D::Error::custom("ABI item not found"));
+        }
+    }
+    Ok(text.to_owned())
+}
+
+fn signature_schema() -> utoipa::openapi::OneOfBuilder {
+    utoipa::openapi::OneOfBuilder::new()
+        .item(utoipa::schema!(String))
+        .item(utoipa::openapi::ObjectBuilder::new())
+        .item(utoipa::openapi::ArrayBuilder::new().items(utoipa::openapi::ObjectBuilder::new()))
+        .description(Some("Human-readable signature, JSON ABI fragment, or an object containing a full abi array and a canonical item such as event Transfer(address,address,uint256)."))
 }
 
 fn start_block_schema() -> utoipa::openapi::ObjectBuilder {
@@ -79,6 +246,34 @@ fn start_block_schema() -> utoipa::openapi::ObjectBuilder {
 fn enabled_schema() -> utoipa::openapi::ObjectBuilder {
     utoipa::schema!(bool)
         .description(Some("`false` pauses indexing; `true` resumes from the current cursor."))
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub(crate) struct CoverageRow {
+    pub filter_rejections_tracked: bool,
+    pub from_block: u64,
+    pub through_block: u64,
+    #[schema(value_type = String)]
+    pub block_hash: B256,
+    #[schema(value_type = String)]
+    pub parent_hash: B256,
+    pub generation: i64,
+    #[schema(value_type = String)]
+    pub commit_id: B256,
+}
+
+impl From<parseon_core::ports::storage::CoverageSpan> for CoverageRow {
+    fn from(span: parseon_core::ports::storage::CoverageSpan) -> Self {
+        Self {
+            filter_rejections_tracked: span.filter_rejections_tracked,
+            from_block: span.from_block,
+            through_block: span.through_block,
+            block_hash: span.block_hash,
+            parent_hash: span.parent_hash,
+            generation: span.generation,
+            commit_id: span.commit_id,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -97,6 +292,14 @@ impl From<AbiParam> for AbiParamSchema {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub(crate) struct MonitorRow {
+    #[schema(schema_with = activation_schema)]
+    pub activation: Option<parseon_core::monitor::Activation>,
+    pub abi_fragment: Option<String>,
+    #[schema(value_type = Option<String>)]
+    pub abi_hash: Option<B256>,
+    pub manifest_name: Option<String>,
+    #[schema(value_type = String)]
+    pub decode_policy: parseon_core::monitor::DecodePolicy,
     pub id: u64,
     pub chain_id: u64,
     #[schema(value_type = String, pattern = "^0x[0-9a-f]{40}$")]
@@ -111,6 +314,9 @@ pub(crate) struct MonitorRow {
     pub param_schema: Vec<AbiParamSchema>,
     pub start_block: u64,
     pub end_block: Option<u64>,
+    pub generation: i64,
+    #[schema(value_type = Option<String>)]
+    pub cursor_hash: Option<B256>,
     pub cursor: Option<u64>,
     pub completed: bool,
     pub enabled: bool,
@@ -123,6 +329,14 @@ pub(crate) struct MonitorRow {
 impl From<MonitorView> for MonitorRow {
     fn from(record: MonitorView) -> Self {
         Self {
+            activation: record
+                .definition
+                .as_ref()
+                .map(|d| d.activation)
+                .filter(|window| *window != parseon_core::monitor::Activation::default()),
+            abi_fragment: record.definition.as_ref().and_then(|d| d.abi_fragment.clone()),
+            abi_hash: record.definition.as_ref().and_then(|d| d.abi_hash),
+            manifest_name: record.definition.and_then(|d| d.manifest.map(|m| m.name)),
             id: record.id.get(),
             chain_id: record.chain_id,
             address: record.address,
@@ -132,6 +346,9 @@ impl From<MonitorView> for MonitorRow {
             param_schema: record.param_schema.into_iter().map(Into::into).collect(),
             start_block: record.start_block,
             end_block: record.end_block,
+            decode_policy: record.decode_policy,
+            generation: record.generation,
+            cursor_hash: record.cursor_hash,
             cursor: record.cursor,
             completed: record.completed,
             enabled: record.enabled,
@@ -145,6 +362,8 @@ impl From<MonitorView> for MonitorRow {
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FilterPreviewRequest {
+    #[serde(deserialize_with = "signature_input")]
+    #[schema(schema_with = signature_schema)]
     pub signature: String,
     #[schema(value_type = Object)]
     pub filter: FilterExpression,
@@ -212,7 +431,6 @@ impl From<FilterPreview> for FilterPreviewResponse {
 #[derive(Debug, Serialize, ToSchema)]
 pub(crate) struct Health {
     pub status: &'static str,
-    pub monitors: usize,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -222,7 +440,17 @@ pub(crate) struct Status {
 }
 
 #[derive(Debug, Serialize, ToSchema)]
+pub(crate) struct BlockedRange {
+    pub from_block: u64,
+    pub to_block: u64,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
 pub(crate) struct ChainStatusRow {
+    pub last_successful_commit_at: Option<DateTime<Utc>>,
+    pub commit_age_seconds: Option<i64>,
+    pub lag_blocks: Option<u64>,
+    pub blocked_ranges: Vec<BlockedRange>,
     pub chain_id: u64,
     pub enabled: bool,
     pub worker_state: &'static str,
@@ -238,11 +466,23 @@ impl From<ChainStatusSnapshot> for ChainStatusRow {
         Self {
             chain_id: snapshot.chain_id,
             enabled: snapshot.enabled,
+            last_successful_commit_at: snapshot.last_successful_commit_at,
+            commit_age_seconds: snapshot
+                .last_successful_commit_at
+                .map(|timestamp| (Utc::now() - timestamp).num_seconds().max(0)),
+            lag_blocks: snapshot.lag_blocks,
+            blocked_ranges: snapshot
+                .blocked_ranges
+                .into_iter()
+                .flatten()
+                .map(|range| BlockedRange { from_block: range.start(), to_block: range.end() })
+                .collect(),
             worker_state: match snapshot.worker_state {
                 WorkerState::Starting => "starting",
                 WorkerState::Running => "running",
                 WorkerState::Degraded => "degraded",
                 WorkerState::Disabled => "disabled",
+                WorkerState::Suspended => "suspended",
             },
             finalized_head: snapshot.finalized_head,
             last_successful_poll_at: snapshot.last_successful_poll_at,
@@ -253,52 +493,115 @@ impl From<ChainStatusSnapshot> for ChainStatusRow {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub(crate) struct ErrorResponse {
+    pub code: &'static str,
     pub error: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
 pub(crate) struct ResultsQuery {
     #[serde(default = "default_limit")]
     pub limit: u64,
-    #[serde(default)]
-    pub offset: u64,
+    pub cursor: Option<String>,
+    pub from_block: Option<u64>,
+    pub to_block: Option<u64>,
+    pub field: Option<String>,
+    #[param(value_type = Option<String>, example = "gte")]
+    pub op: Option<parseon_core::commands::ResultOperator>,
+    pub value: Option<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
-pub(crate) struct CallMonitorResult {
-    #[schema(value_type = String, pattern = "^0x[0-9a-f]{64}$")]
-    pub tx_hash: TxHash,
-    pub block_number: u64,
-    #[schema(value_type = Object)]
-    pub params: serde_json::Value,
+pub(crate) struct ResultWatermark {
+    pub height: Option<u64>,
+    #[schema(value_type = Option<String>)]
+    pub hash: Option<B256>,
+    pub generation: i64,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
-pub(crate) struct EventMonitorResult {
-    #[schema(value_type = String, pattern = "^0x[0-9a-f]{64}$")]
+pub(crate) struct MonitorResults {
+    pub revision_id: u64,
+    pub chain_id: u64,
+    pub monitor_id: u64,
+    pub watermark: ResultWatermark,
+    pub results: Vec<MonitorResult>,
+    pub next_cursor: Option<String>,
+}
+
+impl From<parseon_core::results::ResultPage> for MonitorResults {
+    fn from(page: parseon_core::results::ResultPage) -> Self {
+        Self {
+            chain_id: page.chain_id,
+            revision_id: page.revision_id,
+            monitor_id: page.monitor_id,
+            watermark: ResultWatermark {
+                height: page.watermark.height,
+                hash: page.watermark.hash,
+                generation: page.watermark.generation,
+            },
+            results: page.results.into_iter().map(Into::into).collect(),
+            next_cursor: page.next_cursor,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub(crate) struct MonitorResult {
+    #[serde(flatten)]
+    #[schema(value_type = ResultData)]
+    pub data: ResultData,
+    #[schema(value_type = String)]
     pub tx_hash: TxHash,
-    pub log_index: u64,
     pub block_number: u64,
+    #[schema(value_type = Option<String>)]
+    pub block_hash: Option<B256>,
+    pub transaction_index: Option<u64>,
+    pub generation: Option<i64>,
     #[schema(value_type = Object)]
     pub params: serde_json::Value,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub(crate) enum MonitorResult {
-    Call(CallMonitorResult),
-    Event(EventMonitorResult),
+pub(crate) enum ResultData {
+    Call {
+        #[schema(value_type = Option<String>)]
+        from: Option<Address>,
+    },
+    Event {
+        log_index: u64,
+        #[schema(value_type = Option<String>)]
+        emitter: Option<Address>,
+    },
 }
 
 impl From<MonitorResultView> for MonitorResult {
     fn from(record: MonitorResultView) -> Self {
-        match record {
-            MonitorResultView::Call { tx_hash, block_number, params } => {
-                Self::Call(CallMonitorResult { tx_hash, block_number, params })
+        let (data, tx_hash, block_number, identity, params) = match record {
+            MonitorResultView::Call { tx_hash, block_number, identity, from, params } => {
+                (ResultData::Call { from }, tx_hash, block_number, identity, params)
             }
-            MonitorResultView::Event { tx_hash, log_index, block_number, params } => {
-                Self::Event(EventMonitorResult { tx_hash, log_index, block_number, params })
+            MonitorResultView::Event {
+                tx_hash,
+                log_index,
+                block_number,
+                identity,
+                emitter,
+                params,
+            } => {
+                (ResultData::Event { log_index, emitter }, tx_hash, block_number, identity, params)
             }
+        };
+        Self {
+            data,
+            tx_hash,
+            block_number,
+            block_hash: identity.block_hash,
+            transaction_index: identity.transaction_index,
+            generation: identity.generation,
+            params,
         }
     }
 }
@@ -329,8 +632,14 @@ mod tests {
             .is_err()
         );
 
-        let row =
-            ChainRow { chain_id: 1, enabled: true, created_at: Utc::now(), updated_at: Utc::now() };
+        let row = ChainRow {
+            last_conflict: None,
+            anchor: None,
+            chain_id: 1,
+            enabled: true,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
         let value = serde_json::to_value(row).unwrap();
         assert!(value.get("rpc_url").is_none());
         assert!(!value.to_string().contains("secret"));
@@ -368,6 +677,13 @@ mod tests {
     #[test]
     fn monitor_response_keeps_only_fixed_size_target_identity() {
         let row = MonitorRow {
+            activation: None,
+            abi_fragment: None,
+            abi_hash: None,
+            manifest_name: None,
+            generation: 0,
+            cursor_hash: None,
+            decode_policy: parseon_core::monitor::DecodePolicy::Strict,
             id: 1,
             chain_id: 1,
             address: Address::ZERO,
@@ -393,6 +709,8 @@ mod tests {
     fn serializes_minimal_results() {
         let call_hash = TxHash::repeat_byte(0x11);
         let call = MonitorResult::from(MonitorResultView::Call {
+            identity: parseon_core::ports::storage::ResultIdentity::default(),
+            from: None,
             tx_hash: call_hash,
             block_number: 10,
             params: serde_json::json!({"value": "42"}),
@@ -401,7 +719,7 @@ mod tests {
             serde_json::to_value(call).unwrap(),
             serde_json::json!({
                 "kind": "call",
-                "tx_hash": call_hash.to_string(),
+                "tx_hash": call_hash.to_string(), "from":null, "block_hash":null, "transaction_index":null, "generation":null,
                 "block_number": 10,
                 "params": {"value": "42"}
             })
@@ -409,6 +727,8 @@ mod tests {
 
         let event_hash = TxHash::repeat_byte(0x22);
         let event = MonitorResult::from(MonitorResultView::Event {
+            identity: parseon_core::ports::storage::ResultIdentity::default(),
+            emitter: None,
             tx_hash: event_hash,
             log_index: 3,
             block_number: 11,
@@ -418,11 +738,23 @@ mod tests {
             serde_json::to_value(event).unwrap(),
             serde_json::json!({
                 "kind": "event",
-                "tx_hash": event_hash.to_string(),
+                "tx_hash": event_hash.to_string(), "emitter":null, "block_hash":null, "transaction_index":null, "generation":null,
                 "log_index": 3,
                 "block_number": 11,
                 "params": {"owner": "0x1"}
             })
         );
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub(crate) struct DeletionImpact {
+    pub monitors: u64,
+    pub result_rows: u64,
+}
+
+impl From<parseon_core::ports::DeletionImpact> for DeletionImpact {
+    fn from(impact: parseon_core::ports::DeletionImpact) -> Self {
+        Self { monitors: impact.monitors, result_rows: impact.result_rows }
     }
 }
