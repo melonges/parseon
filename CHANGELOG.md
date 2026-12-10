@@ -15,6 +15,7 @@ All notable changes to Parseon are documented in this file.
 - Add authenticated management roles, origin controls, scan quotas, liveness and readiness probes, per-chain health and credential-redacted audit logs.
 - Add a four-configuration CI matrix and reproducible service-backed benchmarks for replay, failover, backup and restore, deep pagination, receiver outages and comparison with Ponder and rindexer.
 
+- Add an optional, persistent pgAdmin Compose profile with an automatically registered connection to the development PostgreSQL database.
 - Apply chain creation, enable/disable, and deletion to running workers without restarting Parseon; deletions stop the worker before removing its data.
 - Rotate a chain's RPC endpoint URL in place on the running worker via Alloy's `Http::set_url`, resetting endpoint capability probes while keeping the cached chain ID; sources that cannot rotate restart their worker instead.
 - Allow multiple monitors to target the same chain, contract, and function selector or event topic while retaining independent ranges, filters, cursors, and result storage.

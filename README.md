@@ -40,7 +40,9 @@ parseon-server
 └── parseon-webhook-sink ────> parseon-core
 ```
 
-Start PostgreSQL with `docker compose up -d`, or start the MongoDB development replica set and eRPC gateway with `docker compose --profile mongodb --profile erpc up -d`. Configure the selected backend through `STORAGE_URL`, then register direct RPC or complete eRPC URLs through `POST /chains`.
+Start PostgreSQL with `docker compose up -d`, or include its preconfigured pgAdmin UI with `docker compose --profile pgadmin up -d`. pgAdmin is then available at [http://localhost:5050](http://localhost:5050) using `admin@parseon.dev` / `admin`; the `parseon` database connection is registered automatically. Override the development login or port with `PGADMIN_DEFAULT_EMAIL`, `PGADMIN_DEFAULT_PASSWORD`, and `PGADMIN_PORT`.
+
+Start the MongoDB development replica set and eRPC gateway with `docker compose --profile mongodb --profile erpc up -d`. Configure the selected backend through `STORAGE_URL`, then register direct RPC or complete eRPC URLs through `POST /chains`.
 
 See [adapter configuration and guarantees](./docs/adapters.md) for feature builds, MongoDB requirements, eRPC smoke checks, the webhook JSON contract, and Compose profiles.
 

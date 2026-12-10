@@ -1,0 +1,16 @@
+{
+  "Servers": {
+    "1": {
+      "Name": "Parseon PostgreSQL",
+      "Group": "Servers",
+      "Host": "postgres",
+      "Port": 5432,
+      "MaintenanceDB": "parseon",
+      "Username": "postgres",
+      "ConnectionParameters": {
+        "sslmode": "prefer",
+        "passfile": ".pgpass"
+      }
+    }
+  }
+}

@@ -46,7 +46,7 @@
 
 ## Running Parseon
 
-1. `docker compose up -d` — starts PostgreSQL 16 on `localhost:5432`; `docker compose --profile mongodb --profile erpc up -d` also starts the MongoDB replica set and eRPC gateway.
+1. `docker compose up -d` — starts PostgreSQL 16 on `localhost:5432`; `docker compose --profile pgadmin up -d` also starts the preconfigured pgAdmin UI on `http://localhost:5050`; `docker compose --profile mongodb --profile erpc up -d` also starts the MongoDB replica set and eRPC gateway.
 2. `cp .env.example .env` — `.env` is gitignored; loaded via `dotenvy` + clap env vars.
 3. Run the Parseon app on the host. Its default `STORAGE_URL` connects to the
    Compose PostgreSQL instance.
