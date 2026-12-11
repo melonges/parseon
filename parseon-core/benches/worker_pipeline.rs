@@ -187,7 +187,8 @@ fn benchmark_sharing(c: &mut Criterion) {
                 transaction_index: u64::from(index),
                 hash: B256::with_last_byte(index),
                 from: Address::ZERO,
-                to: Address::repeat_byte(1),
+                to: Some(Address::repeat_byte(1)),
+                value: alloy::primitives::U256::ZERO,
                 input: Bytes::from(vec![index; 256]),
             })
             .collect(),

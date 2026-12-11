@@ -56,27 +56,35 @@ impl SinkBatch {
         let monitors = commit.monitors.iter().map(|m| (m.id, m)).collect::<HashMap<_, _>>();
         let mut batches = BTreeMap::<(MonitorId, BlockNumber), Self>::new();
         for row in &commit.results {
-            let (id, number, hash, params) = match row {
-                DecodedResult::Call(c) => (c.monitor_id, c.block_number, c.block_hash, &c.params),
-                DecodedResult::Event(e) => (e.monitor_id, e.block_number, e.block_hash, &e.params),
+            let (id, number, hash) = match row {
+                DecodedResult::AddressActivity(a) => (a.monitor_id, a.block_number, a.block_hash),
+                DecodedResult::Call(c) => (c.monitor_id, c.block_number, c.block_hash),
+                DecodedResult::Event(e) => (e.monitor_id, e.block_number, e.block_hash),
             };
             let monitor =
                 monitors.get(&id).ok_or_else(|| anyhow::anyhow!("unknown result monitor"))?;
             let Some(subscription) = monitor.delivery.subscription(id) else { continue };
             let value = match (row, monitor.target.as_ref()) {
+                (DecodedResult::AddressActivity(a), Target::AddressActivity(_)) => {
+                    SinkResult::AddressActivity {
+                        tx_hash: a.transaction_hash,
+                        transaction_index: a.transaction_index,
+                        activity: a.activity.clone(),
+                    }
+                }
                 (DecodedResult::Call(c), Target::Call(target)) => SinkResult::Call {
                     tx_hash: c.transaction_hash,
                     transaction_index: c.transaction_index,
                     from: c.from,
                     to: c.to,
-                    params: super::canonical_params(&target.inputs, params)?,
+                    params: super::canonical_params(&target.inputs, &c.params)?,
                 },
                 (DecodedResult::Event(e), Target::Event(target)) => SinkResult::Event {
                     tx_hash: e.transaction_hash,
                     transaction_index: e.transaction_index,
                     emitter: target.address,
                     log_index: e.log_index,
-                    params: super::canonical_params(&target.params, params)?,
+                    params: super::canonical_params(&target.params, &e.params)?,
                 },
                 _ => anyhow::bail!("result kind disagrees with monitor"),
             };
@@ -98,6 +106,12 @@ impl SinkBatch {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SinkResult {
+    AddressActivity {
+        tx_hash: TxHash,
+        transaction_index: u64,
+        #[serde(flatten)]
+        activity: crate::activity::AddressActivity,
+    },
     Call {
         tx_hash: TxHash,
         transaction_index: u64,

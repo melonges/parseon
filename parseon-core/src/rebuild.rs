@@ -352,7 +352,8 @@ impl<'a> Pages<'a> {
         while self.height().await? == Some(height) {
             let row = self.rows.pop_front().context("missing result row")?;
             let key = match &row {
-                ResultRecord::Call { tx_hash, .. } => (*tx_hash, 0),
+                ResultRecord::AddressActivity { tx_hash, .. }
+                | ResultRecord::Call { tx_hash, .. } => (*tx_hash, 0),
                 ResultRecord::Event { tx_hash, log_index, .. } => (*tx_hash, *log_index),
             };
             let encoded = serde_json::to_vec(&row)?;

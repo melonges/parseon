@@ -12,11 +12,15 @@ pub(super) async fn publish(
     commit: BlockCommit,
 ) -> anyhow::Result<CommitOutcome> {
     let chain = commit.chain;
-    let calls =
-        commit.results.iter().filter(|result| matches!(result, DecodedResult::Call(_))).count()
-            as u64;
+    let mut counts = crate::ports::telemetry::ResultCounts::default();
+    for row in &commit.results {
+        match row {
+            DecodedResult::Call(_) => counts.calls += 1,
+            DecodedResult::Event(_) => counts.events += 1,
+            DecodedResult::AddressActivity(_) => counts.address_activity += 1,
+        }
+    }
     let heights = commit.boundary.number.saturating_sub(commit.from_block).saturating_add(1);
-    let events = commit.results.len() as u64 - calls;
     let _history_permit = if let Some(history) = context.history_writes {
         tokio::select! {
             biased;
@@ -44,8 +48,7 @@ pub(super) async fn publish(
             context.telemetry.record_commit(
                 chain.id,
                 heights,
-                calls,
-                events,
+                counts,
                 "success",
                 started.elapsed(),
             );
@@ -55,14 +58,7 @@ pub(super) async fn publish(
             Ok(CommitOutcome::Committed(commit.results.len()))
         }
         Err(error) => {
-            context.telemetry.record_commit(
-                chain.id,
-                heights,
-                calls,
-                events,
-                "error",
-                started.elapsed(),
-            );
+            context.telemetry.record_commit(chain.id, heights, counts, "error", started.elapsed());
             Err(error)
         }
     }

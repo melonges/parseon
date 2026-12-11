@@ -20,7 +20,7 @@ pub struct CreateMonitor {
     pub decode_policy: crate::monitor::DecodePolicy,
     pub chain_id: ChainId,
     pub address: Address,
-    pub signature: String,
+    pub signature: Option<String>,
     pub start_block: Option<BlockNumber>,
     pub end_block: Option<BlockNumber>,
     pub filter: Option<FilterExpression>,

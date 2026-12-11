@@ -1,4 +1,5 @@
 pub mod abi;
+pub mod activity;
 pub mod commands;
 pub mod exception;
 pub mod filter;

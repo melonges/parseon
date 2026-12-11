@@ -49,6 +49,7 @@ impl MonitorIndex {
             FxHashMap::<(Address, B256), FxHashMap<EventLayout, IndexedEventLayout>>::default();
         for (index, monitor) in monitors.iter().enumerate() {
             match monitor.target.as_ref() {
+                Target::AddressActivity(_) => {}
                 Target::Call(target) => {
                     let layout = CallLayout(
                         target.inputs.iter().map(crate::abi::AbiParam::sol_type).collect(),
@@ -206,6 +207,7 @@ fn call_exception(
     monitor: &Monitor,
     block: &SourceBlock,
     tx: &crate::BlockTransaction,
+    to: Address,
     reason: String,
 ) -> anyhow::Result<DecodeException> {
     budget.take(
@@ -222,7 +224,7 @@ fn call_exception(
         block_hash: block.hash,
         transaction_index: tx.transaction_index,
         transaction_hash: tx.hash,
-        raw: RawCandidate::Call { from: tx.from, to: tx.to, input: tx.input.clone() },
+        raw: RawCandidate::Call { from: tx.from, to, input: tx.input.clone() },
     })
 }
 
@@ -258,7 +260,8 @@ pub(crate) fn decode_calls(
         else {
             continue;
         };
-        let Some(layouts) = monitors.calls.get(&(tx.to, selector)) else {
+        let Some(to) = tx.to else { continue };
+        let Some(layouts) = monitors.calls.get(&(to, selector)) else {
             continue;
         };
         let active = monitors.active_at(monitor_indices, block.number, tx.transaction_index, None);
@@ -279,6 +282,7 @@ pub(crate) fn decode_calls(
                             &monitors.monitors[index],
                             block,
                             tx,
+                            to,
                             error.to_string(),
                         )?);
                     }
@@ -294,7 +298,7 @@ pub(crate) fn decode_calls(
                     block_number: block.number,
                     tx_hash: tx.hash,
                     from: tx.from,
-                    to: tx.to,
+                    to,
                     params: &params,
                 })? {
                     budget.take(crate::worker::budget::row_bytes(&params))?;
@@ -305,7 +309,7 @@ pub(crate) fn decode_calls(
                         block_number: block.number,
                         transaction_hash: tx.hash,
                         from: tx.from,
-                        to: tx.to,
+                        to,
                         params: params.clone(),
                     });
                 } else {
@@ -598,7 +602,8 @@ mod tests {
             transaction_index: 0,
             hash: B256::ZERO,
             from: Address::ZERO,
-            to: contract,
+            to: Some(contract),
+            value: alloy::primitives::U256::ZERO,
             input: call.abi_encode().into(),
         };
         let monitor = Monitor {
@@ -708,7 +713,8 @@ mod tests {
             transaction_index: 0,
             hash: B256::repeat_byte(9),
             from: Address::ZERO,
-            to: contract,
+            to: Some(contract),
+            value: alloy::primitives::U256::ZERO,
             input: call.abi_encode().into(),
         };
         let block = SourceBlock {
@@ -831,14 +837,16 @@ mod tests {
                     transaction_index: 0,
                     hash: B256::repeat_byte(1),
                     from: Address::ZERO,
-                    to: first_address,
+                    to: Some(first_address),
+                    value: alloy::primitives::U256::ZERO,
                     input: first_selector.to_vec().into(),
                 },
                 BlockTransaction {
                     transaction_index: 0,
                     hash: B256::repeat_byte(2),
                     from: Address::ZERO,
-                    to: second_address,
+                    to: Some(second_address),
+                    value: alloy::primitives::U256::ZERO,
                     input: second_selector.to_vec().into(),
                 },
             ],

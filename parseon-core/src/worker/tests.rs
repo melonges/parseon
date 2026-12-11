@@ -265,28 +265,32 @@ impl BlockSource for CandidateSource {
                     transaction_index: 0,
                     hash: B256::repeat_byte(1),
                     from: Address::ZERO,
-                    to: Address::ZERO,
+                    to: Some(Address::ZERO),
+                    value: alloy::primitives::U256::ZERO,
                     input: vec![1, 2, 3, 4].into(),
                 },
                 BlockTransaction {
                     transaction_index: 1,
                     hash: B256::repeat_byte(2),
                     from: Address::ZERO,
-                    to: Address::ZERO,
+                    to: Some(Address::ZERO),
+                    value: alloy::primitives::U256::ZERO,
                     input: vec![4, 3, 2, 1].into(),
                 },
                 BlockTransaction {
                     transaction_index: 2,
                     hash: B256::repeat_byte(3),
                     from: Address::ZERO,
-                    to: Address::repeat_byte(1),
+                    to: Some(Address::repeat_byte(1)),
+                    value: alloy::primitives::U256::ZERO,
                     input: vec![1, 2, 3, 4].into(),
                 },
                 BlockTransaction {
                     transaction_index: 3,
                     hash: B256::repeat_byte(4),
                     from: Address::ZERO,
-                    to: Address::ZERO,
+                    to: Some(Address::ZERO),
+                    value: alloy::primitives::U256::ZERO,
                     input: vec![1, 2, 3].into(),
                 },
             ],
@@ -723,7 +727,7 @@ async fn fetches_once_and_fans_out_overlapping_call_monitors() {
             .iter()
             .map(|result| match result {
                 crate::DecodedResult::Call(call) => call.monitor_id.get(),
-                crate::DecodedResult::Event(_) => panic!("unexpected event result"),
+                _ => panic!("unexpected result kind"),
             })
             .collect::<Vec<_>>(),
         [7, 8]

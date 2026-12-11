@@ -44,8 +44,8 @@ pub struct ManifestPlan {
     pub name: String,
     pub action: &'static str,
     pub source: &'static str,
-    pub target_hash: String,
-    pub abi_hash: B256,
+    pub target_hash: Option<String>,
+    pub abi_hash: Option<B256>,
     pub existing_monitor_id: Option<u64>,
     pub start_block: u64,
     pub finalized_head: u64,
@@ -80,6 +80,9 @@ impl From<MonitorRecord> for MonitorView {
     fn from(record: MonitorRecord) -> Self {
         let filter = record.filter.map(|filter| filter.expression);
         let (address, kind, selector, topic0, param_schema) = match record.target {
+            Target::AddressActivity(address) => {
+                (address, MonitorKind::AddressActivity, None, None, Vec::new())
+            }
             Target::Call(target) => {
                 (target.address, MonitorKind::Call, Some(target.selector), None, target.inputs)
             }

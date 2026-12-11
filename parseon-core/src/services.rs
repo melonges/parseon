@@ -225,7 +225,16 @@ impl MonitorService {
         estimate: bool,
     ) -> anyhow::Result<(NewMonitor, Option<u64>)> {
         let chain = Chain::new(command.chain_id);
-        let target = parse_target(command.address, &command.signature)?;
+        let target = if let Some(signature) = command.signature.as_deref() {
+            parse_target(command.address, signature)?
+        } else {
+            if command.filter.is_some()
+                || command.decode_policy != crate::monitor::DecodePolicy::Strict
+            {
+                return Err(invalid("address activity does not accept ABI options"));
+            }
+            Target::AddressActivity(command.address)
+        };
         let activation = command.activation.unwrap_or_default();
         activation.validate(&target).map_err(invalid)?;
         let start = command.start_block.or(activation.from.map(|position| position.block_number));
@@ -267,7 +276,7 @@ impl MonitorService {
             NewMonitor {
                 definition: DefinitionMetadata {
                     activation,
-                    ..DefinitionMetadata::new(command.signature, manifest)
+                    ..DefinitionMetadata::from_fragment(command.signature, manifest)
                 },
                 decode_policy: command.decode_policy,
                 chain,
@@ -326,8 +335,9 @@ impl MonitorService {
             .history_probe(&monitor, (remaining_from <= last).then_some(remaining_from), head)
             .await;
         let target_hash = match monitor.target {
-            Target::Call(target) => format!("{:#x}", target.selector),
-            Target::Event(target) => format!("{:#x}", target.topic0),
+            Target::AddressActivity(_) => None,
+            Target::Call(target) => Some(format!("{:#x}", target.selector)),
+            Target::Event(target) => Some(format!("{:#x}", target.topic0)),
         };
         Ok(crate::views::ManifestPlan {
             history_probe,
@@ -335,7 +345,7 @@ impl MonitorService {
             source,
             name: identity.name,
             target_hash,
-            abi_hash: monitor.definition.abi_hash.expect("manifest includes an ABI fragment"),
+            abi_hash: monitor.definition.abi_hash,
             existing_monitor_id: existing.map(|row| row.id.get()),
             start_block: start,
             finalized_head: head,

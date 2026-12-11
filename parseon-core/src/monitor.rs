@@ -63,7 +63,7 @@ impl Activation {
         if self.from.zip(self.until).is_some_and(|(from, until)| from >= until) {
             return Err("activation.from must precede activation.until");
         }
-        if matches!(target, Target::Call(_))
+        if !matches!(target, Target::Event(_))
             && [self.from, self.until]
                 .into_iter()
                 .flatten()

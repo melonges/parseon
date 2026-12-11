@@ -701,6 +701,55 @@ impl BlockSource for JsonRpcBlockSource {
         .map_err(source_request_error)
     }
 
+    async fn fetch_complete_receipts(
+        &self,
+        reference: BlockRef,
+        block: &SourceBlock,
+    ) -> anyhow::Result<Vec<parseon_core::activity::SourceReceipt>> {
+        if self.block_receipts_capability.load(Ordering::Relaxed) != CAPABILITY_UNSUPPORTED {
+            let response = self
+                .observed("receipts", "block_receipts", async {
+                    Ok(self.provider.get_block_receipts(reference.number.into()).await?)
+                })
+                .await;
+            match response {
+                Ok(Some(receipts)) if receipts.len() >= block.transaction_count => {
+                    self.block_receipts_capability.store(CAPABILITY_SUPPORTED, Ordering::Relaxed);
+                    return receipts
+                        .iter()
+                        .map(|r| fetch::activity_receipt(r, reference))
+                        .collect();
+                }
+                Ok(_) => {}
+                Err(error) if block_receipts_unavailable(&error) => {
+                    self.block_receipts_capability.store(CAPABILITY_UNSUPPORTED, Ordering::Relaxed);
+                }
+                Err(error) => return Err(source_request_error(error)),
+            }
+        }
+        let hashes: Vec<_> = block.transactions.iter().map(|tx| tx.hash).collect();
+        let mut pending = stream::iter(hashes.into_iter().map(|hash| {
+            self.observed("receipts", "single", async move {
+                let receipt = self
+                    .provider
+                    .get_transaction_receipt(hash)
+                    .await?
+                    .with_context(|| format!("receipt for {hash} not found"))?;
+                anyhow::ensure!(
+                    receipt.transaction_hash() == hash,
+                    "receipt response hash mismatch"
+                );
+                fetch::activity_receipt(&receipt, reference)
+            })
+        }))
+        .buffered(self.request_concurrency);
+        let mut receipts = Vec::with_capacity(block.transactions.len());
+        while let Some(receipt) = pending.next().await {
+            receipts.push(receipt.map_err(source_request_error)?);
+        }
+        Ok(receipts)
+    }
+
     async fn fetch_execution_outcomes(
         &self,
         block: BlockRef,
@@ -1240,8 +1289,10 @@ mod tests {
         asserter.push_success(&header);
         let full = source(asserter).fetch_block(10).await.unwrap();
         assert_eq!(full.transaction_count, 3);
-        assert_eq!(full.transactions.len(), 1);
-        assert_eq!(full.transactions[0].transaction_index, 1);
+        assert_eq!(
+            full.transactions.iter().map(|tx| (tx.transaction_index, tx.to)).collect::<Vec<_>>(),
+            [(0, None), (1, Some(Address::ZERO)), (2, None)]
+        );
     }
 
     #[tokio::test]

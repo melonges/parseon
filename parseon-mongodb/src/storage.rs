@@ -74,7 +74,7 @@ struct MonitorDocument {
     chain_id: i64,
     address: String,
     kind: String,
-    signature_hash: String,
+    signature_hash: Option<String>,
     param_schema: Vec<StoredParam>,
     start_block: i64,
     end_block: Option<i64>,
@@ -94,17 +94,20 @@ impl TryFrom<NewMonitor> for MonitorDocument {
     type Error = anyhow::Error;
     fn try_from(input: NewMonitor) -> AppResult<Self> {
         let (address, kind, signature_hash, params) = match &input.target {
+            Target::AddressActivity(address) => {
+                (format!("{address:#x}"), "address_activity", None, &[][..])
+            }
             Target::Call(target) => (
                 format!("{:#x}", target.address),
                 "call",
-                format!("{:#x}", target.selector),
-                &target.inputs,
+                Some(format!("{:#x}", target.selector)),
+                target.inputs.as_slice(),
             ),
             Target::Event(target) => (
                 format!("{:#x}", target.address),
                 "event",
-                format!("{:#x}", target.topic0),
-                &target.params,
+                Some(format!("{:#x}", target.topic0)),
+                target.params.as_slice(),
             ),
         };
         let now = bson::DateTime::now();
@@ -143,6 +146,8 @@ impl TryFrom<NewMonitor> for MonitorDocument {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ResultDocument {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    activity: Option<parseon_core::activity::AddressActivity>,
     numeric_keys: Document,
     block_hash: Option<String>,
     transaction_index: i64,
@@ -305,14 +310,15 @@ impl MongoStorage {
             })
             .collect::<AppResult<Vec<_>>>()?;
         match row.kind.as_str() {
+            "address_activity" => Ok(Target::AddressActivity(address)),
             "call" => Ok(Target::Call(CallTarget {
                 address,
-                selector: Selector::from_str(&row.signature_hash)?,
+                selector: Selector::from_str(row.signature_hash.as_deref().unwrap_or_default())?,
                 inputs: params,
             })),
             "event" => Ok(Target::Event(EventTarget {
                 address,
-                topic0: B256::from_str(&row.signature_hash)?,
+                topic0: B256::from_str(row.signature_hash.as_deref().unwrap_or_default())?,
                 params,
             })),
             kind => anyhow::bail!("invalid monitor kind {kind}"),
@@ -1160,13 +1166,14 @@ impl ResultRepository for MongoStorage {
         query: ResultQuery,
     ) -> AppResult<Vec<ResultRecord>> {
         let kind = match monitor.target {
+            Target::AddressActivity(_) => "address_activity",
             Target::Call(_) => "call",
             Target::Event(_) => "event",
         };
         let (mut filter, sort) = result_query(to_i64(monitor.id.get(), "monitor id")?, kind)?;
         filter.insert("block_number", doc! { "$gte":to_i64(query.from_block,"from block")?, "$lte":to_i64(query.to_block,"to block")? });
         if let Some(after) = query.after {
-            let field = if kind == "call" { "transaction_index" } else { "log_index" };
+            let field = if kind == "event" { "log_index" } else { "transaction_index" };
             let block = to_i64(after.block_number, "after block")?;
             filter.insert("$or", vec![doc!{"block_number":{"$lt":block}},
                 doc!{"block_number":block, field:{"$lt":after.index}},
@@ -1197,7 +1204,11 @@ impl ResultRepository for MongoStorage {
                 generation: row.generation,
             };
             let address = row.source_address.as_deref().map(Address::from_str).transpose()?;
-            result.push(if kind == "call" {
+            result.push(if kind == "address_activity" {
+                let activity =
+                    row.activity.ok_or_else(|| anyhow::anyhow!("missing stored activity"))?;
+                ResultRecord::AddressActivity { tx_hash, block_number, identity, activity }
+            } else if kind == "call" {
                 ResultRecord::Call { tx_hash, block_number, identity, from: address, params }
             } else {
                 ResultRecord::Event {
@@ -1223,6 +1234,7 @@ fn bson_filter(
 ) -> AppResult<(String, Bson)> {
     let value = &field.value;
     let schema = match &monitor.target {
+        Target::AddressActivity(_) => anyhow::bail!("activity has no ABI fields"),
         Target::Call(c) => &c.inputs,
         Target::Event(e) => &e.params,
     };
@@ -1263,6 +1275,30 @@ fn result_document(
     result: &DecodedResult,
 ) -> AppResult<ResultDocument> {
     match result {
+        DecodedResult::AddressActivity(a) => {
+            let monitor = monitors
+                .get(&a.monitor_id)
+                .ok_or_else(|| anyhow::anyhow!("unknown activity monitor"))?;
+            anyhow::ensure!(
+                matches!(*monitor.target, Target::AddressActivity(_)),
+                "activity result references another monitor kind"
+            );
+            Ok(ResultDocument {
+                chain_id,
+                monitor_id: to_i64(a.monitor_id.get(), "monitor id")?,
+                block_hash: Some(format!("{:#x}", a.block_hash)),
+                transaction_index: to_i64(a.transaction_index, "transaction index")?,
+                generation: Some(monitor.generation),
+                source_address: None,
+                kind: "address_activity".into(),
+                tx_hash: format!("{:#x}", a.transaction_hash),
+                log_index: None,
+                block_number: to_i64(a.block_number, "block number")?,
+                activity: Some(a.activity.clone()),
+                params: Document::new(),
+                numeric_keys: Document::new(),
+            })
+        }
         DecodedResult::Call(call) => {
             let monitor = monitors
                 .get(&call.monitor_id)
@@ -1271,6 +1307,7 @@ fn result_document(
                 anyhow::bail!("call result references event monitor")
             };
             Ok(ResultDocument {
+                activity: None,
                 chain_id,
                 monitor_id: to_i64(call.monitor_id.get(), "monitor id")?,
                 block_hash: Some(format!("{:#x}", call.block_hash)),
@@ -1293,6 +1330,7 @@ fn result_document(
                 anyhow::bail!("event result references call monitor")
             };
             Ok(ResultDocument {
+                activity: None,
                 chain_id,
                 monitor_id: to_i64(event.monitor_id.get(), "monitor id")?,
                 block_hash: Some(format!("{:#x}", event.block_hash)),
@@ -1378,7 +1416,7 @@ fn binary(bytes: impl AsRef<[u8]>) -> Binary {
 }
 
 fn indexes() -> Vec<(&'static str, IndexModel)> {
-    vec![
+    let mut indexes = vec![
         (
             "monitor_coverage",
             index(doc! {"monitor_id":1,"through_block":1}, "monitor_coverage_range", true, None),
@@ -1436,43 +1474,34 @@ fn indexes() -> Vec<(&'static str, IndexModel)> {
             ),
         ),
         ("monitors", index(doc! { "chain_id": 1, "id": 1 }, "monitors_chain_order", false, None)),
+    ];
+    for (kind, identity, keyset, position) in [
+        ("call", "results_call_identity", "results_call_keyset", "transaction_index"),
         (
-            "results",
-            index(
-                doc! { "monitor_id": 1, "tx_hash": 1 },
-                "results_call_identity",
-                true,
-                Some(doc! { "kind": "call" }),
-            ),
+            "address_activity",
+            "results_activity_identity",
+            "results_activity_keyset",
+            "transaction_index",
         ),
-        (
+        ("event", "results_event_identity", "results_event_keyset", "log_index"),
+    ] {
+        let condition = Some(doc! { "kind": kind });
+        let mut keys = doc! { "monitor_id": 1, "tx_hash": 1 };
+        if kind == "event" {
+            keys.insert("log_index", 1);
+        }
+        indexes.push(("results", index(keys, identity, true, condition.clone())));
+        indexes.push((
             "results",
             index(
-                doc! { "monitor_id": 1, "tx_hash": 1, "log_index": 1 },
-                "results_event_identity",
-                true,
-                Some(doc! { "kind": "event" }),
-            ),
-        ),
-        (
-            "results",
-            index(
-                doc! { "monitor_id": 1, "block_number": -1, "transaction_index":-1, "tx_hash": -1 },
-                "results_call_keyset",
+                doc! { "monitor_id": 1, "block_number": -1, position: -1, "tx_hash": -1 },
+                keyset,
                 false,
-                Some(doc! { "kind": "call" }),
+                condition,
             ),
-        ),
-        (
-            "results",
-            index(
-                doc! { "monitor_id": 1, "block_number": -1, "log_index": -1, "tx_hash": -1 },
-                "results_event_keyset",
-                false,
-                Some(doc! { "kind": "event" }),
-            ),
-        ),
-    ]
+        ));
+    }
+    indexes
 }
 
 fn missing_index(error: &mongodb::error::Error) -> bool {
@@ -1485,7 +1514,9 @@ fn missing_index(error: &mongodb::error::Error) -> bool {
 
 fn result_query(monitor_id: i64, kind: &str) -> AppResult<(Document, Document)> {
     let sort = match kind {
-        "call" => doc! { "block_number": -1, "transaction_index":-1, "tx_hash": -1 },
+        "call" | "address_activity" => {
+            doc! { "block_number": -1, "transaction_index":-1, "tx_hash": -1 }
+        }
         "event" => doc! { "block_number": -1, "log_index": -1, "tx_hash": -1 },
         _ => anyhow::bail!("invalid monitor kind {kind}"),
     };

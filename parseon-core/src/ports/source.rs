@@ -80,6 +80,13 @@ pub trait BlockSource: Send + Sync {
     async fn chain_id(&self) -> anyhow::Result<u64>;
     async fn finalized_head(&self) -> anyhow::Result<BlockNumber>;
     async fn fetch_block(&self, block_number: BlockNumber) -> anyhow::Result<SourceBlock>;
+    async fn fetch_complete_receipts(
+        &self,
+        _reference: BlockRef,
+        _block: &SourceBlock,
+    ) -> anyhow::Result<Vec<crate::activity::SourceReceipt>> {
+        anyhow::bail!("complete receipts unavailable from this source")
+    }
     async fn fetch_execution_outcomes(
         &self,
         block: BlockRef,

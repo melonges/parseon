@@ -56,6 +56,7 @@ impl Cursor {
 
 #[derive(Debug, Clone)]
 pub enum Target {
+    AddressActivity(Address),
     Call(CallTarget),
     Event(EventTarget),
 }
@@ -109,7 +110,8 @@ pub struct BlockTransaction {
     pub transaction_index: u64,
     pub hash: B256,
     pub from: Address,
-    pub to: Address,
+    pub to: Option<Address>,
+    pub value: U256,
     pub input: Bytes,
 }
 
@@ -201,6 +203,7 @@ pub struct DecodedEvent {
 
 #[derive(Debug, Clone)]
 pub enum DecodedResult {
+    AddressActivity(crate::activity::ActivityRecord),
     Call(DecodedCall),
     Event(DecodedEvent),
 }

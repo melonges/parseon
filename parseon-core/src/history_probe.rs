@@ -38,6 +38,13 @@ impl MonitorService {
             }
             let block = source.block_ref(monitor.chain, first).await?;
             let (strategy, checked, status) = match &monitor.target {
+                Target::AddressActivity(_) => {
+                    let full = source.fetch_block(first).await?;
+                    block.verify_observation(full.block_ref(block.chain))?;
+                    let _receipts =
+                        crate::activity::receipts(source.as_ref(), &full, block).await?;
+                    ("json-rpc", "full_block_and_all_receipts", "sampled")
+                }
                 Target::Event(event) => {
                     let target = LogTarget::new(event.address, event.topic0);
                     let strategy = source.probe_event_history(block, target, probe.dataset).await?;
@@ -72,8 +79,10 @@ async fn sample_call(
     let tx = block
         .transactions
         .iter()
-        .find(|tx| tx.to == target.address && tx.input.starts_with(target.selector.as_slice()))
-        .or_else(|| block.transactions.first());
+        .find(|tx| {
+            tx.to == Some(target.address) && tx.input.starts_with(target.selector.as_slice())
+        })
+        .or_else(|| block.transactions.iter().find(|tx| tx.to.is_some()));
     let Some(tx) = tx else {
         return Ok(("json-rpc", "full_block_without_call_transactions", "partial"));
     };

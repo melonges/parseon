@@ -283,8 +283,7 @@ impl Telemetry for Metrics {
         &self,
         chain_id: u64,
         heights: u64,
-        calls: u64,
-        events: u64,
+        results: parseon_core::ports::telemetry::ResultCounts,
         outcome: &'static str,
         elapsed: Duration,
     ) {
@@ -296,7 +295,11 @@ impl Telemetry for Metrics {
             return;
         }
         self.inner.blocks_committed.get_or_create(&Self::chain_labels(chain_id)).inc_by(heights);
-        for (kind, count) in [("call", calls), ("event", events)] {
+        for (kind, count) in [
+            ("call", results.calls),
+            ("event", results.events),
+            ("address_activity", results.address_activity),
+        ] {
             if count > 0 {
                 self.inner
                     .results_committed
@@ -346,7 +349,17 @@ mod tests {
         metrics.rpc_received(8453, 1000);
         metrics.rpc_wait(8453, "backoff", Duration::from_secs(2));
         metrics.record_cache(8453, true);
-        metrics.record_commit(8453, 10, 2, 1, "success", Duration::from_millis(1));
+        metrics.record_commit(
+            8453,
+            10,
+            parseon_core::ports::telemetry::ResultCounts {
+                calls: 2,
+                events: 1,
+                address_activity: 1,
+            },
+            "success",
+            Duration::from_millis(1),
+        );
         metrics.set_worker_lag(8453, 7);
         metrics.adjust_in_flight(8453, "storage", 1);
 

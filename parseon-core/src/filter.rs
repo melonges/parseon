@@ -471,6 +471,9 @@ fn resolve_field(
         .or_else(|| field.strip_prefix("topics."))
         .ok_or_else(|| FilterError::at(path, format!("unknown field `{field}`")))?;
     let params = match target {
+        Target::AddressActivity(_) => {
+            return Err(FilterError::at(path, "address activity has no ABI parameters"));
+        }
         Target::Call(target) => &target.inputs,
         Target::Event(target) => &target.params,
     };

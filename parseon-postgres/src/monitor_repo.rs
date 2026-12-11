@@ -37,7 +37,7 @@ pub(crate) struct MonitorRecord {
     pub chain_id: i64,
     pub address: Vec<u8>,
     pub kind: String,
-    pub signature_hash: Vec<u8>,
+    pub signature_hash: Option<Vec<u8>>,
     pub param_schema: Json<Vec<StoredParam>>,
     pub start_block: i64,
     pub end_block: Option<i64>,
@@ -54,17 +54,20 @@ pub(crate) struct MonitorRecord {
 
 pub(crate) async fn create_prepared(pool: &PgPool, input: &NewMonitor) -> AppResult<MonitorRecord> {
     let (address, kind, signature_hash, abi_params) = match &input.target {
+        Target::AddressActivity(address) => {
+            (address.as_slice(), MonitorKind::AddressActivity, None, &[][..])
+        }
         Target::Call(target) => (
             target.address.as_slice(),
             MonitorKind::Call,
-            target.selector.as_slice(),
-            &target.inputs,
+            Some(target.selector.as_slice()),
+            target.inputs.as_slice(),
         ),
         Target::Event(target) => (
             target.address.as_slice(),
             MonitorKind::Event,
-            target.topic0.as_slice(),
-            &target.params,
+            Some(target.topic0.as_slice()),
+            target.params.as_slice(),
         ),
     };
     let params = abi_params

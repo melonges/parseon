@@ -129,6 +129,7 @@ impl BlockCommit {
         }
         for result in &self.results {
             let (id, number, hash) = match result {
+                DecodedResult::AddressActivity(a) => (a.monitor_id, a.block_number, a.block_hash),
                 DecodedResult::Call(call) => (call.monitor_id, call.block_number, call.block_hash),
                 DecodedResult::Event(event) => {
                     (event.monitor_id, event.block_number, event.block_hash)
@@ -224,6 +225,7 @@ pub struct ChainRecord {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MonitorKind {
+    AddressActivity,
     Call,
     Event,
 }
@@ -232,6 +234,7 @@ impl MonitorKind {
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::AddressActivity => "address_activity",
             Self::Call => "call",
             Self::Event => "event",
         }
@@ -293,11 +296,18 @@ impl DefinitionMetadata {
 
     #[must_use]
     pub fn new(abi_fragment: String, manifest: Option<ManifestIdentity>) -> Self {
+        Self::from_fragment(Some(abi_fragment), manifest)
+    }
+
+    pub(crate) fn from_fragment(
+        abi_fragment: Option<String>,
+        manifest: Option<ManifestIdentity>,
+    ) -> Self {
         Self {
             activation: crate::monitor::Activation::default(),
             published: false,
-            abi_hash: Some(alloy::primitives::keccak256(abi_fragment.as_bytes())),
-            abi_fragment: Some(abi_fragment),
+            abi_hash: abi_fragment.as_ref().map(alloy::primitives::keccak256),
+            abi_fragment,
             manifest,
             rebuild: None,
         }
@@ -369,6 +379,14 @@ pub struct ResultIdentity {
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ResultRecord {
+    AddressActivity {
+        tx_hash: TxHash,
+        block_number: BlockNumber,
+        #[serde(flatten)]
+        identity: ResultIdentity,
+        #[serde(flatten)]
+        activity: crate::activity::AddressActivity,
+    },
     Call {
         tx_hash: TxHash,
         block_number: BlockNumber,
@@ -391,7 +409,8 @@ pub enum ResultRecord {
 impl ResultRecord {
     pub fn position(&self) -> anyhow::Result<crate::commands::ResultPosition> {
         let (block_number, index, tx_hash) = match self {
-            Self::Call { tx_hash, block_number, identity, .. } => (
+            Self::AddressActivity { tx_hash, block_number, identity, .. }
+            | Self::Call { tx_hash, block_number, identity, .. } => (
                 *block_number,
                 identity.transaction_index.map(i64::try_from).transpose()?.unwrap_or(-1),
                 *tx_hash,

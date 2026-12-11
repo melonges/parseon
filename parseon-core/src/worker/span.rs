@@ -76,7 +76,7 @@ impl Span<'_> {
                 anchors.insert((number, hash));
             }
             match monitors[i].target.as_ref() {
-                Target::Call(_) => has_calls = true,
+                Target::AddressActivity(_) | Target::Call(_) => has_calls = true,
                 Target::Event(target) => {
                     if let Some(scope) = monitors[i].filter.indexed_topics() {
                         let mut query_target = LogTarget::new(target.address, target.topic0);
@@ -352,6 +352,7 @@ impl Span<'_> {
                 .map(|&i| self.index.monitors()[i].id.get())
                 .collect();
             results.retain(|row| match row {
+                DecodedResult::AddressActivity(a) => eligible.contains(&a.monitor_id.get()),
                 DecodedResult::Call(c) => eligible.contains(&c.monitor_id.get()),
                 DecodedResult::Event(e) => eligible.contains(&e.monitor_id.get()),
             });
@@ -367,6 +368,7 @@ impl Span<'_> {
         let mut per_monitor = BTreeMap::<u64, CommitRows>::new();
         for row in batch.results {
             let id = match &row {
+                DecodedResult::AddressActivity(a) => a.monitor_id,
                 DecodedResult::Call(c) => c.monitor_id,
                 DecodedResult::Event(e) => e.monitor_id,
             };

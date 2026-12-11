@@ -67,7 +67,7 @@ struct PgParam {
     kind: PgColumnType,
 }
 fn postgres_params(kind: &str, params: &[StoredParam]) -> AppResult<Vec<PgParam>> {
-    anyhow::ensure!(matches!(kind, "call" | "event"), "invalid monitor kind");
+    anyhow::ensure!(matches!(kind, "call" | "event" | "address_activity"), "invalid monitor kind");
     params
         .iter()
         .enumerate()
@@ -109,7 +109,7 @@ pub(crate) async fn create_result_table(
     let table = Identifier::new(result_table_name(id)?)?;
     let params = postgres_params(kind, params)?;
     let cols = match kind {
-        "call" => CALL_COLUMNS,
+        "call" | "address_activity" => CALL_COLUMNS,
         "event" => EVENT_COLUMNS,
         _ => anyhow::bail!("invalid monitor kind"),
     };
@@ -123,10 +123,14 @@ pub(crate) async fn create_result_table(
         "block_hash BYTEA NOT NULL",
         "transaction_index BIGINT NOT NULL CHECK(transaction_index >= 0)",
         "generation BIGINT NOT NULL",
-        "source_address BYTEA NOT NULL",
     ] {
         separated.push(column);
     }
+    separated.push(if kind == "address_activity" {
+        "activity JSONB NOT NULL"
+    } else {
+        "source_address BYTEA NOT NULL"
+    });
     for p in &params {
         separated
             .push(Identifier::new(&p.column)?)
@@ -139,10 +143,10 @@ pub(crate) async fn create_result_table(
         .push(Identifier::new(format!("monitor_{id}_block_idx"))?)
         .push(" ON ")
         .push(table)
-        .push(if kind == "call" {
-            " (block_number, transaction_index, tx_hash)"
-        } else {
+        .push(if kind == "event" {
             " (block_number, log_index, tx_hash)"
+        } else {
+            " (block_number, transaction_index, tx_hash)"
         })
         .build()
         .execute(&mut **tx)
@@ -254,6 +258,41 @@ pub(crate) async fn insert_calls(
     }
     Ok(())
 }
+pub(crate) async fn insert_activity(
+    conn: &mut PgConnection,
+    id: i64,
+    generation: i64,
+    inputs: &[&parseon_core::activity::ActivityRecord],
+) -> AppResult<()> {
+    let table = Identifier::new(result_table_name(id)?)?;
+    for chunk in inputs.chunks(BIND_LIMIT / 6) {
+        let mut qb = QueryBuilder::new("INSERT INTO ");
+        qb.push(&table).push(
+            " (tx_hash,block_number,block_hash,transaction_index,generation,activity) VALUES ",
+        );
+        for (index, row) in chunk.iter().enumerate() {
+            if index != 0 {
+                qb.push(",");
+            }
+            qb.push("(")
+                .push_bind(row.transaction_hash.as_slice())
+                .push(",")
+                .push_bind(pg_types::to_i64(row.block_number, "block number")?)
+                .push(",")
+                .push_bind(row.block_hash.as_slice())
+                .push(",")
+                .push_bind(pg_types::to_i64(row.transaction_index, "transaction index")?)
+                .push(",")
+                .push_bind(generation)
+                .push(",")
+                .push_bind(sqlx::types::Json(&row.activity))
+                .push(")");
+        }
+        qb.build().persistent(false).execute(&mut *conn).await?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn insert_events(
     conn: &mut PgConnection,
     id: i64,
@@ -340,7 +379,7 @@ pub(crate) async fn query_results(
         .push_bind(pg_types::to_i64(query.from_block, "from block")?)
         .push(" AND ")
         .push_bind(pg_types::to_i64(query.to_block, "to block")?);
-    let order = if kind == "call" { "transaction_index" } else { "log_index" };
+    let order = if kind == "event" { "log_index" } else { "transaction_index" };
     if let Some(after) = query.after {
         qb.push(" AND (block_number,")
             .push(order)
@@ -400,6 +439,15 @@ pub(crate) async fn query_results(
                 transaction_index: u64::try_from(row.try_get::<i64, _>("transaction_index")?).ok(),
                 generation: row.try_get("generation")?,
             };
+            if kind == "address_activity" {
+                let activity = row.try_get::<sqlx::types::Json<_>, _>("activity")?.0;
+                return Ok(ResultRecord::AddressActivity {
+                    tx_hash,
+                    block_number,
+                    identity,
+                    activity,
+                });
+            }
             let address = row
                 .try_get::<Option<Vec<u8>>, _>("source_address")?
                 .map(|v| pg_types::address(&v))

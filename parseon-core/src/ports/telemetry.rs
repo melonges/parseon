@@ -2,6 +2,13 @@ use std::time::Duration;
 
 use crate::{BlockNumber, ChainId};
 
+#[derive(Default, Clone, Copy)]
+pub struct ResultCounts {
+    pub calls: u64,
+    pub events: u64,
+    pub address_activity: u64,
+}
+
 pub trait Telemetry: Send + Sync {
     fn rpc_credits(&self, _chain: ChainId, _units: u64, _reported_responses: u64) {}
     fn rpc_sent(&self, _chain: ChainId, _elements: usize, _json_bytes: usize) {}
@@ -23,8 +30,7 @@ pub trait Telemetry: Send + Sync {
         &self,
         chain_id: ChainId,
         heights: u64,
-        calls: u64,
-        events: u64,
+        results: ResultCounts,
         outcome: &'static str,
         elapsed: Duration,
     );
@@ -47,7 +53,7 @@ impl Telemetry for NoopTelemetry {
     ) {
     }
     fn record_cache(&self, _: ChainId, _: bool) {}
-    fn record_commit(&self, _: ChainId, _: u64, _: u64, _: u64, _: &'static str, _: Duration) {}
+    fn record_commit(&self, _: ChainId, _: u64, _: ResultCounts, _: &'static str, _: Duration) {}
     fn set_worker_lag(&self, _: ChainId, _: BlockNumber) {}
     fn adjust_in_flight(&self, _: ChainId, _: &'static str, _: i64) {}
     fn render(&self) -> anyhow::Result<String> {

@@ -6,6 +6,8 @@ All notable changes to Parseon are documented in this file.
 
 ### Added
 
+- Track a wallet or contract with an `address_activity` monitor or named manifest. Results and signed webhooks group top-level activity, emitted logs, and recognized token transfers and approvals by transaction on both storage backends.
+
 - Inspect the positions of successfully decoded calls and events rejected by a monitor filter, and compare their identities across rebuilt revisions.
 - Record finalized coverage for every committed monitor range, including empty scans. Inspect its boundary hashes, generation and deterministic commit ID through the coverage API.
 - Deliver versioned, HMAC-signed webhooks from a transactional outbox with ordered subscription sequences, bounded retention, dead-letter inspection and administrative redrive.

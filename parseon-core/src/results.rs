@@ -79,6 +79,11 @@ fn result_filter(
         (None, None, None) => Ok(None),
         (Some(field), Some(value), op) if field.len().saturating_add(value.len()) <= 2048 => {
             let schema = match target {
+                Target::AddressActivity(_) => {
+                    return Err(PageError::Invalid(
+                        "address activity has no ABI parameters".into(),
+                    ));
+                }
                 Target::Call(c) => &c.inputs,
                 Target::Event(e) => &e.params,
             };

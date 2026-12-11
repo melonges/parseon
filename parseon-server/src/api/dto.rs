@@ -75,8 +75,32 @@ impl From<ChainView> for ChainRow {
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(untagged, try_from = "Box<serde_json::value::RawValue>")]
+pub(crate) enum CreateMonitor {
+    Abi(AbiMonitor),
+    AddressActivity(AddressMonitor),
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct CreateMonitor {
+pub(crate) struct AddressMonitor {
+    pub kind: AddressMonitorKind,
+    pub chain_id: u64,
+    #[schema(value_type = String, pattern = "^0x[0-9a-fA-F]{40}$")]
+    pub address: Address,
+    pub start_block: Option<u64>,
+    pub end_block: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AddressMonitorKind {
+    AddressActivity,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AbiMonitor {
     #[schema(schema_with = activation_schema)]
     pub activation: Option<parseon_core::monitor::Activation>,
     #[serde(default)]
@@ -97,14 +121,52 @@ pub(crate) struct CreateMonitor {
     pub filter: Option<FilterExpression>,
 }
 
+impl TryFrom<Box<serde_json::value::RawValue>> for CreateMonitor {
+    type Error = serde_json::Error;
+
+    fn try_from(raw: Box<serde_json::value::RawValue>) -> Result<Self, Self::Error> {
+        #[derive(Deserialize)]
+        struct Discriminator {
+            kind: Option<AddressMonitorKind>,
+        }
+        let discriminator: Discriminator = serde_json::from_str(raw.get())?;
+        if discriminator.kind.is_some() {
+            serde_json::from_str(raw.get()).map(Self::AddressActivity)
+        } else {
+            serde_json::from_str(raw.get()).map(Self::Abi)
+        }
+    }
+}
+
 impl From<CreateMonitor> for parseon_core::commands::CreateMonitor {
     fn from(body: CreateMonitor) -> Self {
+        let body = match body {
+            CreateMonitor::Abi(abi) => abi,
+            CreateMonitor::AddressActivity(AddressMonitor {
+                kind: AddressMonitorKind::AddressActivity,
+                chain_id,
+                address,
+                start_block,
+                end_block,
+            }) => {
+                return Self {
+                    activation: None,
+                    decode_policy: parseon_core::monitor::DecodePolicy::Strict,
+                    chain_id,
+                    address,
+                    signature: None,
+                    start_block,
+                    end_block,
+                    filter: None,
+                };
+            }
+        };
         Self {
             activation: body.activation,
             decode_policy: body.decode_policy,
             chain_id: body.chain_id,
             address: body.address,
-            signature: body.signature,
+            signature: Some(body.signature),
             start_block: body.start_block,
             end_block: body.end_block,
             filter: body.filter,
@@ -127,9 +189,9 @@ pub(crate) struct ManifestPlan {
     pub name: String,
     pub action: &'static str,
     pub source: &'static str,
-    pub target_hash: String,
-    #[schema(value_type = String)]
-    pub abi_hash: B256,
+    pub target_hash: Option<String>,
+    #[schema(value_type = Option<String>)]
+    pub abi_hash: Option<B256>,
     pub existing_monitor_id: Option<u64>,
     pub start_block: u64,
     pub finalized_head: u64,
@@ -298,8 +360,9 @@ pub(crate) struct MonitorRow {
     #[schema(value_type = Option<String>)]
     pub abi_hash: Option<B256>,
     pub manifest_name: Option<String>,
-    #[schema(value_type = String)]
-    pub decode_policy: parseon_core::monitor::DecodePolicy,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub decode_policy: Option<parseon_core::monitor::DecodePolicy>,
     pub id: u64,
     pub chain_id: u64,
     #[schema(value_type = String, pattern = "^0x[0-9a-f]{40}$")]
@@ -346,7 +409,8 @@ impl From<MonitorView> for MonitorRow {
             param_schema: record.param_schema.into_iter().map(Into::into).collect(),
             start_block: record.start_block,
             end_block: record.end_block,
-            decode_policy: record.decode_policy,
+            decode_policy: (record.kind != parseon_core::ports::MonitorKind::AddressActivity)
+                .then_some(record.decode_policy),
             generation: record.generation,
             cursor_hash: record.cursor_hash,
             cursor: record.cursor,
@@ -559,29 +623,103 @@ pub(crate) struct MonitorResult {
     pub block_hash: Option<B256>,
     pub transaction_index: Option<u64>,
     pub generation: Option<i64>,
-    #[schema(value_type = Object)]
-    pub params: serde_json::Value,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum ResultData {
+    AddressActivity {
+        #[schema(value_type = String)]
+        from: Address,
+        #[schema(value_type = Option<String>)]
+        to: Option<Address>,
+        value_wei: String,
+        succeeded: bool,
+        #[schema(value_type = Vec<String>)]
+        roles: std::collections::BTreeSet<parseon_core::activity::Role>,
+        logs: Vec<ActivityLog>,
+    },
     Call {
+        #[schema(value_type = Object)]
+        params: serde_json::Value,
         #[schema(value_type = Option<String>)]
         from: Option<Address>,
     },
     Event {
+        #[schema(value_type = Object)]
+        params: serde_json::Value,
         log_index: u64,
         #[schema(value_type = Option<String>)]
         emitter: Option<Address>,
     },
 }
 
+#[derive(Debug, Serialize, ToSchema)]
+pub(crate) struct ActivityLog {
+    log_index: u64,
+    #[schema(value_type = String)]
+    emitter: Address,
+    #[schema(value_type = Vec<String>)]
+    topics: Vec<B256>,
+    #[schema(value_type = String)]
+    data: parseon_core::Bytes,
+    #[schema(value_type = Vec<String>)]
+    roles: std::collections::BTreeSet<parseon_core::activity::Role>,
+    token: Option<TokenEvent>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub(crate) struct TokenEvent {
+    standard: String,
+    event: String,
+    #[schema(value_type = std::collections::BTreeMap<String, String>)]
+    participants: std::collections::BTreeMap<parseon_core::activity::Role, Address>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    token_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    values: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approved: Option<bool>,
+}
+
+impl From<parseon_core::activity::ActivityLog> for ActivityLog {
+    fn from(log: parseon_core::activity::ActivityLog) -> Self {
+        Self {
+            log_index: log.log_index,
+            emitter: log.emitter,
+            topics: log.topics,
+            data: log.data,
+            roles: log.roles,
+            token: log.token.map(|t| TokenEvent {
+                standard: t.standard,
+                event: t.event,
+                participants: t.participants,
+                token_ids: t.token_ids,
+                values: t.values,
+                approved: t.approved,
+            }),
+        }
+    }
+}
+
 impl From<MonitorResultView> for MonitorResult {
     fn from(record: MonitorResultView) -> Self {
-        let (data, tx_hash, block_number, identity, params) = match record {
+        let (data, tx_hash, block_number, identity) = match record {
+            MonitorResultView::AddressActivity { tx_hash, block_number, identity, activity } => (
+                ResultData::AddressActivity {
+                    from: activity.from,
+                    to: activity.to,
+                    value_wei: activity.value_wei,
+                    succeeded: activity.succeeded,
+                    roles: activity.roles,
+                    logs: activity.logs.into_iter().map(Into::into).collect(),
+                },
+                tx_hash,
+                block_number,
+                identity,
+            ),
             MonitorResultView::Call { tx_hash, block_number, identity, from, params } => {
-                (ResultData::Call { from }, tx_hash, block_number, identity, params)
+                (ResultData::Call { from, params }, tx_hash, block_number, identity)
             }
             MonitorResultView::Event {
                 tx_hash,
@@ -591,7 +729,7 @@ impl From<MonitorResultView> for MonitorResult {
                 emitter,
                 params,
             } => {
-                (ResultData::Event { log_index, emitter }, tx_hash, block_number, identity, params)
+                (ResultData::Event { log_index, emitter, params }, tx_hash, block_number, identity)
             }
         };
         Self {
@@ -601,7 +739,6 @@ impl From<MonitorResultView> for MonitorResult {
             block_hash: identity.block_hash,
             transaction_index: identity.transaction_index,
             generation: identity.generation,
-            params,
         }
     }
 }
@@ -675,6 +812,23 @@ mod tests {
     }
 
     #[test]
+    fn address_activity_requires_an_address_and_excludes_abi_options() {
+        let request =
+            serde_json::json!({"kind":"address_activity","chain_id":1,"address":Address::ZERO});
+        assert!(serde_json::from_value::<CreateMonitor>(request.clone()).is_ok());
+        for key in ["signature", "filter", "decode_policy"] {
+            let mut body = request.clone();
+            body[key] = serde_json::Value::Null;
+            assert!(serde_json::from_value::<CreateMonitor>(body).is_err());
+        }
+        for key in ["chain_id", "address", "kind"] {
+            let mut body = request.clone();
+            body.as_object_mut().unwrap().remove(key);
+            assert!(serde_json::from_value::<CreateMonitor>(body).is_err());
+        }
+    }
+
+    #[test]
     fn monitor_response_keeps_only_fixed_size_target_identity() {
         let row = MonitorRow {
             activation: None,
@@ -683,7 +837,7 @@ mod tests {
             manifest_name: None,
             generation: 0,
             cursor_hash: None,
-            decode_policy: parseon_core::monitor::DecodePolicy::Strict,
+            decode_policy: Some(parseon_core::monitor::DecodePolicy::Strict),
             id: 1,
             chain_id: 1,
             address: Address::ZERO,

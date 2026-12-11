@@ -227,7 +227,10 @@ mod tests {
         assert_eq!(schemas["CreateChain"]["properties"]["rpc_url"]["writeOnly"], true);
         assert_eq!(schemas["CreateChain"]["properties"]["rpc_url"]["format"], "uri");
         assert!(schemas["MonitorRow"]["properties"].get("chain_id").is_some());
-        assert!(schemas["CreateMonitor"]["properties"].get("chain_id").is_some());
+        assert_eq!(schemas["CreateMonitor"]["oneOf"].as_array().unwrap().len(), 2);
+        for name in ["AddressMonitor", "AbiMonitor"] {
+            assert!(schemas[name]["properties"].get("chain_id").is_some());
+        }
 
         let monitor_parameters = paths["/monitors"]["get"]["parameters"].as_array().unwrap();
         assert_eq!(monitor_parameters[0]["name"], "chain_id");

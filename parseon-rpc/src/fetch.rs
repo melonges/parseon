@@ -1,4 +1,4 @@
-use alloy::consensus::Transaction;
+use alloy::consensus::{Transaction, TxReceipt};
 use alloy::eips::BlockNumberOrTag;
 use alloy::network::primitives::BlockTransactionsKind;
 use alloy::network::{BlockResponse, ReceiptResponse, TransactionResponse};
@@ -52,12 +52,12 @@ pub(crate) async fn fetch_block(
             "transaction {} does not belong to block {block_number} at position {index}",
             tx.tx_hash()
         );
-        let Some(to) = tx.to() else { continue };
         out.push(BlockTransaction {
             transaction_index,
             hash: tx.tx_hash(),
             from: tx.from(),
-            to,
+            to: tx.to(),
+            value: tx.value(),
             input: tx.input().clone(),
         });
     }
@@ -148,6 +148,21 @@ pub(crate) async fn logs_from_receipts(
         }
     }
     Ok(logs)
+}
+
+pub(crate) fn activity_receipt(
+    receipt: &AnyTransactionReceipt,
+    block: BlockRef,
+) -> anyhow::Result<parseon_core::activity::SourceReceipt> {
+    anyhow::ensure!(
+        receipt.0.inner.inner.status_or_post_state().is_eip658(),
+        "receipt lacks an execution status"
+    );
+    Ok(parseon_core::activity::SourceReceipt {
+        outcome: receipt_outcome(receipt.transaction_hash(), Some(receipt), block)?,
+        contract_address: receipt.contract_address(),
+        logs: receipt.logs().iter().cloned().map(normalize_log).collect::<anyhow::Result<_>>()?,
+    })
 }
 
 pub(crate) async fn fetch_receipt(

@@ -49,12 +49,18 @@ pub(super) async fn prepare_calls(
             let selector =
                 transaction.input.get(..4).and_then(|bytes| Selector::try_from(bytes).ok())?;
             monitor_index
-                .has_call(plan.block_number, transaction.to, selector, &plan.monitor_indices)
+                .has_call(plan.block_number, transaction.to?, selector, &plan.monitor_indices)
                 .then_some(index)
         })
         .collect::<Vec<_>>();
     let hashes = candidates.iter().map(|index| block.transactions[*index].hash).collect::<Vec<_>>();
-    let outcomes = if hashes.is_empty() {
+    let planned = || plan.monitor_indices.iter().map(|&i| monitor_index.monitors()[i].as_ref());
+    let mut results = Vec::new();
+    let outcomes = if planned().any(|m| matches!(*m.target, crate::Target::AddressActivity(_))) {
+        let receipts = crate::activity::receipts(source, &block, reference).await?;
+        results = crate::activity::decode(&block, &receipts, planned(), &mut budget)?;
+        candidates.iter().map(|&i| receipts[i].outcome.clone()).collect()
+    } else if hashes.is_empty() {
         Vec::new()
     } else {
         source.fetch_execution_outcomes(reference, block.transaction_count, &hashes).await?
@@ -67,7 +73,7 @@ pub(super) async fn prepare_calls(
         &candidates,
         outcomes,
     )?;
-    let results = calls.into_iter().map(DecodedResult::Call).collect();
+    results.extend(calls.into_iter().map(DecodedResult::Call));
     Ok(PreparedCalls { boundary: reference, results, exceptions, rejections })
 }
 

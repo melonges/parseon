@@ -43,14 +43,18 @@ impl PostgresStorage {
             .map(monitor_repo::StoredParam::to_abi)
             .collect::<Result<Vec<_>, _>>()?;
         match row.kind.as_str() {
+            "address_activity" => Ok(Target::AddressActivity(address)),
             "call" => Ok(Target::Call(CallTarget {
                 address,
-                selector: pg_types::selector(&row.signature_hash)?,
+                selector: pg_types::selector(row.signature_hash.as_deref().unwrap_or_default())?,
                 inputs: params,
             })),
             "event" => Ok(Target::Event(EventTarget {
                 address,
-                topic0: pg_types::b256(&row.signature_hash, "event topic0")?,
+                topic0: pg_types::b256(
+                    row.signature_hash.as_deref().unwrap_or_default(),
+                    "event topic0",
+                )?,
                 params,
             })),
             kind => anyhow::bail!("invalid monitor kind {kind}"),
@@ -330,9 +334,20 @@ async fn insert_results(
         .map(|row| Ok((pg_types::from_monitor_id(row.id)?, row)))
         .collect::<anyhow::Result<HashMap<_, _>>>()?;
 
+    let mut activity = HashMap::new();
     let (mut calls, mut events) = (HashMap::new(), HashMap::new());
     for result in results {
         match result {
+            DecodedResult::AddressActivity(a) => {
+                let row = rows
+                    .get(&a.monitor_id)
+                    .ok_or_else(|| anyhow::anyhow!("unknown activity monitor"))?;
+                anyhow::ensure!(
+                    row.kind == "address_activity",
+                    "activity result references another monitor kind"
+                );
+                activity.entry((row.id, row.generation)).or_insert_with(Vec::new).push(a);
+            }
             DecodedResult::Call(call) => {
                 let row = rows
                     .get(&call.monitor_id)
@@ -367,6 +382,9 @@ async fn insert_results(
         }
     }
 
+    for ((id, generation), inputs) in activity {
+        dyn_table::insert_activity(tx, id, generation, &inputs).await?;
+    }
     for (id, inputs) in calls {
         let row = rows.get(&id).ok_or_else(|| anyhow::anyhow!("monitor {id} was not locked"))?;
         dyn_table::insert_calls(tx, row.id, &row.param_schema.0, &inputs).await?;
@@ -675,8 +693,9 @@ impl ResultRepository for PostgresStorage {
         query: ResultQuery,
     ) -> anyhow::Result<Vec<ResultRecord>> {
         let (kind, params) = match &monitor.target {
-            Target::Call(target) => ("call", &target.inputs),
-            Target::Event(target) => ("event", &target.params),
+            Target::AddressActivity(_) => ("address_activity", &[][..]),
+            Target::Call(target) => ("call", target.inputs.as_slice()),
+            Target::Event(target) => ("event", target.params.as_slice()),
         };
         let schema = params
             .iter()
