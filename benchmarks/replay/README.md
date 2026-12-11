@@ -2,6 +2,15 @@
 
 Run these fixtures against a release binary on Linux with Python 3.11 or later and Docker. Each run starts a private, disposable PostgreSQL 16 or MongoDB 8 replica set, registers monitors through HTTP and reads the resulting output. Only the public archive trial needs internet access after dependencies and database images are available.
 
+## Replay the address quickstart
+
+```sh
+cargo build --locked --release -p parseon-server --features webhook-sink
+python3 -B benchmarks/replay/address_activity.py --storage postgres --binary target/release/parseon --webhook
+```
+
+For MongoDB, build with `--no-default-features --features mongodb-storage,webhook-sink` and pass `--storage mongodb`. The replay verifies the README result, advances past a missing receipt after restart, publishes a matching revision, and prints result and comparison digests and signed delivery identities. The verification workflow compares these outputs across backends.
+
 ## Replay the sparse backfill
 
 ```sh

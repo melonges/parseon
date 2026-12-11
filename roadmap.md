@@ -153,6 +153,10 @@ The [improvement plan](IMPROVEMENT_PLAN.md) defines the workloads and release ga
 
 Evaluate Redis when measured cross-worker reads justify it. Kafka and ClickHouse depend on the outbox contract. GraphQL depends on demand for versioned entities. Helm depends on a demonstrated fenced failover.
 
+## v0.9 — Address activity
+
+Register a wallet or contract and backfill its finalized transactions from the README fixture. Each matching transaction includes its top-level roles and ordered matching logs. The PostgreSQL and MongoDB replays check shared receipts, retry after a missing receipt, restart, pagination, revision publication, and signed delivery identities. Internal execution traces remain a future capability.
+
 ## v0.11 — Crate split evaluation
 
 Status: implemented ahead of schedule.
@@ -176,7 +180,7 @@ Add near-head indexing only together with the machinery required to make it corr
 
 ## v1.0 — Production self-hosted Parseon
 
-Make Parseon reliable to operate as infrastructure.
+The 1.0 decision remains open pending operational experience from independent deployments and a multi-day soak.
 
 - Stable database schema.
 - Stable HTTP API.

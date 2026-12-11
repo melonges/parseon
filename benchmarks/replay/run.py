@@ -86,7 +86,7 @@ def restored_environment(env, adapter, container):
 
 
 @contextmanager
-def replay_server(corpus, test_redrive, receiver=None, after_webhook_response=None):
+def replay_server(corpus, test_redrive, receiver=None, after_webhook_response=None, *, port=0):
     counters = Counter()
     methods = Counter()
     deliveries = []
@@ -148,7 +148,7 @@ def replay_server(corpus, test_redrive, receiver=None, after_webhook_response=No
             except (BrokenPipeError, ConnectionResetError):
                 return
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+    with ThreadingHTTPServer(("127.0.0.1", port), Handler) as server:
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:

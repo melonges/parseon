@@ -26,6 +26,60 @@ The project is moving quickly. Issues, ideas, and early contributions are welcom
 
 See the [roadmap](./roadmap.md) for planned milestones, the [terminology guide](./terminology.md) for domain language, and the [changelog](./CHANGELOG.md) for completed work.
 
+## Quickstart — track an address
+
+From the repository root, use stable Rust, Docker Compose, Python 3, curl, and jq. The local fixture has chain ID `31337` and seven finalized blocks. In the first terminal, start a dedicated PostgreSQL database and the fixture.
+
+```sh
+docker compose -p parseon-quickstart up -d --wait postgres
+python3 -B benchmarks/replay/address_fixture.py
+```
+
+In a second terminal, start the default PostgreSQL build.
+
+```sh
+STORAGE_URL=postgres://postgres:postgres@127.0.0.1:5432/parseon \
+HTTP_LISTEN=127.0.0.1:8080 cargo run -q --release -p parseon-server
+```
+
+In a third terminal, register the endpoint and backfill the fixture address. Both ends of the block range are inclusive.
+
+```sh
+api=http://127.0.0.1:8080
+curl -fsS --json '{"rpc_url":"http://127.0.0.1:18545"}' "$api/chains" | jq .chain_id
+id=$(curl -fsS --json '{"kind":"address_activity","chain_id":31337,"address":"0x1111111111111111111111111111111111111111","start_block":1,"end_block":7}' "$api/monitors" | jq -er .id)
+curl -fsS "$api/monitors/$id" | jq '{cursor, cursor_hash, end_block, completed}'
+```
+
+Repeat the last command until `cursor` is `7` and `completed` is `true`. The range contains six matching transactions. Fetch the newest one.
+
+```sh
+curl -fsS "$api/monitors/$id/results?limit=1" | jq '.results[0]'
+```
+
+```json
+{
+  "kind": "address_activity",
+  "from": "0x2222222222222222222222222222222222222222",
+  "to": "0x1111111111111111111111111111111111111111",
+  "value_wei": "42",
+  "succeeded": true,
+  "roles": ["recipient"],
+  "logs": [],
+  "tx_hash": "0x21b8532d57997dc3a2a9a7417347fbab5efbea6c261e992e07dd95b3b1c65baa",
+  "block_number": 7,
+  "block_hash": "0xedbbffe974ae271801e25c2e62818a1ebd091c292de0a40358970c7d90509236",
+  "transaction_index": 0,
+  "generation": 0
+}
+```
+
+Pass the page's `next_cursor` as `cursor` to read older transactions at the same watermark. Block 2 contains a self-transfer with three matching logs in one result. Restarting Parseon with the same database preserves the monitor ID, results, and cursor.
+
+**Using a real chain.** Supply your RPC endpoint in `POST /chains`, then use its returned `chain_id` and your wallet or contract `address` in `POST /monitors`. Set `start_block` to the earliest height you want scanned. Omitting it starts at the current finalized head. Omit `end_block` to keep following new finalized blocks. The endpoint must serve the requested blocks and their receipts with execution status. Address activity covers top-level transactions, successful contract creation, emitted logs, and recognized token participants. Internal execution traces are outside this release.
+
+**Reading progress.** For a bounded scan, `completed: true`, a cursor at the end block, and an empty unfiltered results page mean the scan found zero matching transactions. When receipts are unavailable, the cursor stays before the affected block. Inspect `GET /status` for the chain's `blocked_ranges` and `last_error`, and `GET /monitors/{id}/coverage` for committed ranges. The worker retries automatically.
+
 ## Adapters
 
 Parseon supports compile-time PostgreSQL or MongoDB storage, direct JSON-RPC endpoints including full eRPC gateway routes, a configurable in-memory block cache, and an optional transactional webhook outbox with signed, ordered retries.
