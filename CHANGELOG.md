@@ -4,6 +4,8 @@ All notable changes to Parseon are documented in this file.
 
 ## Unreleased
 
+## 0.9.0 - 2026-12-12
+
 ### Added
 
 - Track a wallet or contract with an `address_activity` monitor or named manifest. Results and signed webhooks group top-level activity, emitted logs, and recognized token transfers and approvals by transaction on both storage backends.
