@@ -1,0 +1,26 @@
+groups:
+  - name: parseon
+    rules:
+      - alert: ParseonCursorStalled
+        expr: max by (chain_id) (parseon_worker_blocked_lanes) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Parseon chain {{ $labels.chain_id }} is blocked"
+          description: "Inspect blocked intervals and the last worker error in /chains/{{ $labels.chain_id }}/health."
+      - alert: ParseonFinalizedConflict
+        expr: max by (chain_id) (parseon_chain_suspended) == 1
+        labels:
+          severity: critical
+        annotations:
+          summary: "Parseon chain {{ $labels.chain_id }} has a finalized conflict"
+          description: "Read the expected and observed hashes from GET /chains/{{ $labels.chain_id }} and follow the finalized conflict recovery procedure."
+      - alert: ParseonWebhookQueueAging
+        expr: (time() - parseon_webhook_oldest_pending_timestamp_seconds > 300) and (parseon_webhook_oldest_pending_timestamp_seconds > 0)
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Oldest pending Parseon webhook is more than five minutes old"
+          description: "Check /deliveries and /deliveries/dead for the affected destination."

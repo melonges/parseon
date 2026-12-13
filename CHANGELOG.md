@@ -9,6 +9,7 @@ All notable changes to Parseon are documented in this file.
 - Use [Etherscan V2](docs/adapters.md#etherscan-v2-historical-backfills) for opt-in historical call, address activity and event discovery. Inspect which ranges used the explorer or fell back to RPC and limit shared API usage.
 - Filter address activity by execution outcome, address role, native value or a token participant in a single log. Preview the same rules, narrow result pages and look up a transaction by hash. New address activity results and webhooks carry block timestamps.
 - Send a signed revision-change webhook in subscription order when a revision is published. Resume an export pinned to the switch boundary and reconcile a receiver's copy with the included reference receiver.
+- Provide production Compose configuration, a versioned container image workflow, Prometheus alert rules and a documented compatibility contract.
 - Exercise populated v0.9 upgrades and publisher and receiver recovery on both storage backends.
 
 ### Changed

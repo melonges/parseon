@@ -32,6 +32,30 @@ Admins can inspect `GET /chains/{chain_id}/deletion-impact` or `GET /monitors/{i
 
 Mutations produce audit log entries with route, method, numeric resource ID when present, credential scope and response status. Tokens, request bodies and query strings are excluded. API errors include a machine-readable `code` and a human-readable `error` message. SIGTERM and Ctrl-C start a graceful drain with a 30-second deadline.
 
+### Container deployment
+
+The [production Compose file](../deploy/compose.yml) runs Parseon as a non-root service with a read-only root filesystem, a readiness check and a loopback port for a reverse proxy. Provision a backed-up database reachable from the container. MongoDB requires a replica set. Store this environment in a private file and substitute the values for your deployment.
+
+```dotenv
+PARSEON_IMAGE=ghcr.io/melonges/parseon:<version>-postgres
+STORAGE_URL=postgresql://parseon:<password>@db.example.org/parseon?sslmode=verify-full
+ADMIN_TOKEN=<generated-token>
+RPC_ALLOWED_ORIGINS=https://rpc.example.org
+```
+
+```sh
+docker compose --env-file production.env -f deploy/compose.yml up -d --wait
+curl -fsS http://127.0.0.1:8080/readyz
+```
+
+Use the `mongodb` image variant for MongoDB and set `STORAGE_DATABASE` to the intended database if it differs from `parseon`. The `postgres-webhook` and `mongodb-webhook` variants also require `WEBHOOK_URL` and `WEBHOOK_SECRET`. The [image workflow](../.github/workflows/images.yml) builds these four variants on explicit dispatch from a version tag. For a local image, use the same Dockerfile and set `PARSEON_IMAGE` to the local tag.
+
+### Alerts and finalized conflicts
+
+Load the [Prometheus alert rules](../deploy/prometheus.rules.yml) and scrape `/metrics` with the reader bearer token. The defaults alert on a blocked indexing lane after five minutes, a suspended chain and a webhook queue with work older than five minutes. For a blocked lane, correlate the reported interval and age with the RPC endpoint's history and receipt availability. For an aging queue, inspect `/deliveries` and redrive the blocked head after correcting the receiver.
+
+A finalized hash conflict suspends the affected chain. Read `GET /chains/{chain_id}` and record `last_conflict.number`, `expected` and `observed` before making a change. Compare both hashes with an independently trusted endpoint at that height. If the endpoint disagrees with Parseon's persisted checkpoint, keep the chain suspended while you inspect its recorded coverage and choose a trusted recovery point. If a replacement endpoint agrees with the recorded checkpoint, patch the chain's `rpc_url` and set `enabled: true`. Wait for its health state and cursor to recover, then compare the coverage and result digest across the recovery boundary. The conflict record remains available after resumption.
+
 ## Monitor manifests
 
 A version 1 JSON manifest names one immutable monitor. First register its chain. Save the example as `transfers.json` and set a start height the endpoint can serve.

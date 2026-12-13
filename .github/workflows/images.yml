@@ -1,0 +1,40 @@
+name: Publish Parseon images
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        storage: [postgres, mongodb]
+        webhook: [false, true]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify the selected release tag
+        env:
+          FEATURES: ${{ matrix.storage }}-storage${{ matrix.webhook && ',webhook-sink' || '' }}
+          VARIANT: ${{ matrix.storage }}${{ matrix.webhook && '-webhook' || '' }}
+        run: |
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml)"
+          test "${GITHUB_REF}" = "refs/tags/v${version}"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:${version}-${VARIANT}"
+          printf 'IMAGE=%s\nFEATURES=%s\nVERSION=%s\n' "$image" "$FEATURES" "$version" >> "$GITHUB_ENV"
+      - name: Build and verify the image
+        run: |
+          docker build --target runtime --build-arg "PARSEON_FEATURES=$FEATURES" --label "org.opencontainers.image.version=$VERSION" --label "org.opencontainers.image.revision=$GITHUB_SHA" --tag "$IMAGE" .
+          docker run --rm "$IMAGE" --help > /dev/null
+      - name: Publish the versioned image
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
