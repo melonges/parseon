@@ -4,6 +4,20 @@ All notable changes to Parseon are documented in this file.
 
 ## Unreleased
 
+### Added
+
+- Use [Etherscan V2](docs/adapters.md#etherscan-v2-historical-backfills) for opt-in historical call, address activity and event discovery. Inspect which ranges used the explorer or fell back to RPC and limit shared API usage.
+- Filter address activity by execution outcome, address role, native value or a token participant in a single log. Preview the same rules, narrow result pages and look up a transaction by hash. New address activity results and webhooks carry block timestamps.
+- Send a signed revision-change webhook in subscription order when a revision is published. Resume an export pinned to the switch boundary and reconcile a receiver's copy with the included reference receiver.
+
+### Changed
+
+- Fall back to bounded transaction receipt batches when a source cannot serve whole-block receipts. Report replay costs and result parity against a full receipt scan for sparse and busy address workloads.
+
+### Fixed
+
+- Let independently verified event monitors continue when a receipt needed by a different monitor is missing. A conflicting finalized hash still suspends the chain.
+
 ## 0.9.0 - 2026-12-12
 
 ### Added

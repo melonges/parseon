@@ -108,6 +108,7 @@ mod tests {
             hash: B256::ZERO,
             parent_hash: B256::ZERO,
             number,
+            timestamp: number,
             transactions: Vec::new(),
         })
     }

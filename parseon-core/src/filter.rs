@@ -5,6 +5,7 @@ use alloy::primitives::{I256, U256};
 use serde::{Deserialize, Serialize};
 
 use crate::abi::AbiParam;
+use crate::activity::{ActivityCriteria, ActivityFilter, AddressActivity};
 use crate::ports::source::IndexedTopics;
 use crate::{Address, B256, BlockNumber, Bytes, DecodedValue, Target};
 
@@ -14,34 +15,41 @@ const MAX_NODES: usize = 128;
 const MAX_DEPTH: usize = 16;
 const MAX_CHILDREN: usize = 32;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum FilterExpression {
     And(AndExpression),
     Or(OrExpression),
     Not(NotExpression),
+    Activity(ActivityExpression),
     Compare(Comparison),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AndExpression {
     pub and: Vec<FilterExpression>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OrExpression {
     pub or: Vec<FilterExpression>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NotExpression {
     pub not: Box<FilterExpression>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActivityExpression {
+    pub activity: Box<ActivityCriteria>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Comparison {
     pub field: String,
@@ -129,6 +137,12 @@ impl Filter {
 
 #[derive(Debug, Clone, Copy)]
 pub enum FilterContext<'a> {
+    Activity {
+        address: Address,
+        block_number: BlockNumber,
+        tx_hash: B256,
+        activity: &'a AddressActivity,
+    },
     Call {
         block_number: BlockNumber,
         tx_hash: B256,
@@ -149,12 +163,19 @@ impl<'a> FilterContext<'a> {
     fn params(&self) -> &'a [DecodedValue] {
         match self {
             Self::Call { params, .. } | Self::Event { params, .. } => params,
+            Self::Activity { .. } => &[],
         }
     }
 }
 
 #[derive(Debug, Clone)]
 pub enum FilterSample {
+    Activity {
+        address: Address,
+        block_number: BlockNumber,
+        tx_hash: B256,
+        activity: AddressActivity,
+    },
     Call {
         block_number: BlockNumber,
         tx_hash: B256,
@@ -184,6 +205,18 @@ pub fn preview(
 ) -> Result<FilterPreview, FilterError> {
     let (definition, filter) = FilterDefinition::prepare(expression, target)?;
     let matches = match (target, sample) {
+        (
+            Target::AddressActivity(address),
+            FilterSample::Activity { block_number, tx_hash, activity, .. },
+        ) => {
+            crate::activity::parse_wei(&activity.value_wei, "/sample/value_wei")?;
+            filter.evaluate(FilterContext::Activity {
+                address: *address,
+                block_number,
+                tx_hash,
+                activity: &activity,
+            })?
+        }
         (Target::Call(target), FilterSample::Call { block_number, tx_hash, from, to, params }) => {
             let values = decode_sample_params(&target.inputs, false, params)?;
             filter.evaluate(FilterContext::Call {
@@ -208,7 +241,7 @@ pub fn preview(
             })?
         }
         _ => {
-            return Err(FilterError::at("/sample/kind", "sample kind does not match signature"));
+            return Err(FilterError::at("/sample/kind", "sample kind does not match target"));
         }
     };
     Ok(FilterPreview { filter: definition.expression, matches })
@@ -219,6 +252,7 @@ pub enum CompiledExpression {
     And(Vec<Self>),
     Or(Vec<Self>),
     Not(Box<Self>),
+    Activity(Box<ActivityFilter>),
     Compare { field: ResolvedField, op: ComparisonOperator, value: FilterValue },
 }
 
@@ -258,6 +292,15 @@ impl CompiledExpression {
                 Ok(false)
             }
             Self::Not(expression) => Ok(!expression.evaluate(context)?),
+            Self::Activity(filter) => match context {
+                FilterContext::Activity { address, activity, .. } => {
+                    filter.matches(address, activity)
+                }
+                _ => Err(FilterError::at(
+                    "/filter",
+                    "activity condition requires an address monitor",
+                )),
+            },
             Self::Compare { field, op, value } => {
                 compare(resolve_value(field, &context)?, *op, value)
             }
@@ -348,7 +391,7 @@ fn validate_limits(expression: &FilterExpression) -> Result<(), FilterError> {
             FilterExpression::Not(value) => {
                 return visit(&value.not, depth + 1, nodes, &format!("{path}/not"));
             }
-            FilterExpression::Compare(_) => None,
+            FilterExpression::Compare(_) | FilterExpression::Activity(_) => None,
         };
         if let Some((children, key)) = children {
             if !(2..=MAX_CHILDREN).contains(&children.len()) {
@@ -420,6 +463,20 @@ fn compile_expression(
             (
                 FilterExpression::Not(NotExpression { not: Box::new(source) }),
                 CompiledExpression::Not(Box::new(compiled)),
+            )
+        }
+        FilterExpression::Activity(value) => {
+            let path = format!("{path}/activity");
+            if !matches!(target, Target::AddressActivity(_)) {
+                return Err(FilterError::at(
+                    path,
+                    "activity condition requires an address monitor",
+                ));
+            }
+            let (activity, filter) = ActivityFilter::prepare(*value.activity, &path)?;
+            (
+                FilterExpression::Activity(ActivityExpression { activity: Box::new(activity) }),
+                CompiledExpression::Activity(Box::new(filter)),
             )
         }
         FilterExpression::Compare(value) => {
@@ -716,11 +773,15 @@ fn resolve_value<'a>(
     Ok(match (field, context) {
         (
             ResolvedField::BlockNumber,
-            FilterContext::Call { block_number, .. } | FilterContext::Event { block_number, .. },
+            FilterContext::Call { block_number, .. }
+            | FilterContext::Event { block_number, .. }
+            | FilterContext::Activity { block_number, .. },
         ) => RuntimeValue::Uint(U256::from(*block_number)),
         (
             ResolvedField::TransactionHash,
-            FilterContext::Call { tx_hash, .. } | FilterContext::Event { tx_hash, .. },
+            FilterContext::Call { tx_hash, .. }
+            | FilterContext::Event { tx_hash, .. }
+            | FilterContext::Activity { tx_hash, .. },
         ) => RuntimeValue::Bytes32(*tx_hash),
         (ResolvedField::CallFrom, FilterContext::Call { from, .. }) => RuntimeValue::Address(*from),
         (ResolvedField::CallTo, FilterContext::Call { to, .. }) => RuntimeValue::Address(*to),
@@ -807,7 +868,7 @@ pub struct FilterError {
 }
 
 impl FilterError {
-    fn at(path: impl Into<String>, message: impl Into<String>) -> Self {
+    pub(crate) fn at(path: impl Into<String>, message: impl Into<String>) -> Self {
         Self { path: path.into(), message: message.into() }
     }
 }

@@ -635,6 +635,7 @@ mod tests {
             hash: B256::ZERO,
             parent_hash: B256::ZERO,
             number: 1,
+            timestamp: 1,
             transactions: vec![transaction.clone()],
         };
         let outcomes = vec![
@@ -722,6 +723,7 @@ mod tests {
             hash: B256::ZERO,
             parent_hash: B256::ZERO,
             number: 10,
+            timestamp: 10,
             transactions: vec![transaction.clone()],
         };
         let (decoded, exceptions, rejections) = decode_calls(
@@ -832,6 +834,7 @@ mod tests {
             hash: B256::ZERO,
             parent_hash: B256::ZERO,
             number: 10,
+            timestamp: 10,
             transactions: vec![
                 BlockTransaction {
                     transaction_index: 0,

@@ -558,6 +558,11 @@ impl MonitorRepository for PostgresStorage {
         );
         sqlx::query("INSERT INTO monitor_publications (monitor_id,active_id) VALUES ($1,$2) ON CONFLICT (monitor_id) DO UPDATE SET active_id=$2,published_at=now()")
             .bind(root).bind(next).execute(&mut *tx).await?;
+        if let Some(config) = self.outbox {
+            let change =
+                parseon_core::ports::SinkBatch::revision_changed(logical_id, source, shadow)?;
+            crate::outbox::enqueue(&mut tx, config, &change).await?;
+        }
         tx.commit().await?;
         Ok(())
     }

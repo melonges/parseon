@@ -385,7 +385,7 @@ async fn index_intervals(
         if lane == Lane::History { finalized_head.saturating_sub(9) } else { finalized_head };
     for mut plan in scheduler::plan_spans(active, planning_head, config.batch_size) {
         state.retries.prepare(&mut plan, active, &progress);
-        let members = plan.monitor_indices.clone();
+        let mut members = plan.monitor_indices.clone();
         let to = plan.to;
         let near_head = plan.from >= finalized_head.saturating_sub(8);
         let mut span = span::Span {
@@ -401,33 +401,30 @@ async fn index_intervals(
             plan,
             pinned: None,
             strict_failure: None,
+            receipt_failures: Vec::new(),
         };
-        match span.run().await {
+        let failure = match span.run().await {
             Err(error) if error.is::<Cancelled>() => return Ok(PollOutcome::Cancelled),
-            Ok(commit::CommitOutcome::Committed(count)) => decoded += count,
+            Ok(commit::CommitOutcome::Committed(count)) => {
+                decoded += count;
+                None
+            }
             Ok(commit::CommitOutcome::Cancelled) => return Ok(PollOutcome::Cancelled),
             Err(error) if error.is::<crate::CheckpointMismatch>() => return Err(error),
             Err(error) => {
-                let message = Arc::<str>::from(crate::status::safe_error_message(&error));
-                for i in members {
-                    let monitor = &active[i];
-                    let next = Cursor(progress[i].cursor).next(monitor.start_block);
-                    if let Some(range) = crate::ports::BlockRange::new(next, to)
-                        && retry::affects_monitor(&error, monitor)
-                    {
-                        state.retries.fail(
-                            monitor,
-                            range,
-                            config.poll_interval,
-                            Arc::clone(&message),
-                            error
-                                .downcast_ref::<crate::ports::sink::RetentionExceeded>()
-                                .map(|e| e.block_number),
-                        );
-                    }
-                }
+                members.retain(|i| {
+                    !span.receipt_failures.iter().any(|(held, _)| held.binary_search(i).is_ok())
+                });
+                Some((members, error))
             }
-        }
+        };
+        state.retries.record_failures(
+            span.receipt_failures.into_iter().chain(failure),
+            active,
+            &progress,
+            to,
+            config.poll_interval,
+        );
     }
 
     let overall_lag =

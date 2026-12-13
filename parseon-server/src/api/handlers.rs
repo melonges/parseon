@@ -13,7 +13,7 @@ use crate::error::{AppError, AppResult};
 use parseon_core::MonitorId;
 use parseon_core::commands::{
     CreateChain as CreateChainCommand, PageLimit, PreviewFilter as PreviewFilterCommand,
-    ResultBounds, UpdateChain as UpdateChainCommand,
+    UpdateChain as UpdateChainCommand,
 };
 
 #[utoipa::path(get, path="/chains/{chain_id}/health", tag="health",
@@ -103,7 +103,20 @@ pub(crate) async fn status(State(state): State<AppState>) -> Json<Status> {
     )
 )]
 pub(crate) async fn metrics(State(state): State<AppState>) -> AppResult<axum::response::Response> {
-    let body = state.telemetry.render()?;
+    #[cfg(not(feature = "webhook-sink"))]
+    let oldest_delivery = None;
+    #[cfg(feature = "webhook-sink")]
+    let oldest_delivery = if let Some(deliveries) = &state.deliveries {
+        let status = deliveries.outbox.status(deliveries.destination).await?;
+        Some(status.oldest_enqueued_at.map_or(0, |time| time.timestamp()))
+    } else {
+        None
+    };
+    let body = crate::metrics::render_health(
+        state.telemetry.render()?,
+        &state.runtime_status,
+        oldest_delivery,
+    )?;
     Ok(([(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], body)
         .into_response())
 }
@@ -402,21 +415,11 @@ pub(crate) async fn list_monitor_results(
     query: Result<Query<ResultsQuery>, axum::extract::rejection::QueryRejection>,
 ) -> AppResult<Json<MonitorResults>> {
     let Query(query) = query.map_err(|error| AppError::BadRequest(error.body_text()))?;
-    let rows = state
-        .monitors
-        .results(
-            monitor_id(id)?,
-            PageLimit::new(query.limit),
-            ResultBounds {
-                from_block: query.from_block,
-                to_block: query.to_block,
-                field: query.field,
-                op: query.op,
-                value: query.value,
-            },
-            query.cursor.as_deref(),
-        )
-        .await?;
+    if query.publication == Some(true) {
+        return Err(AppError::BadRequest("publication requires a physical revision".into()));
+    }
+    let (limit, bounds, cursor) = query.into_parts()?;
+    let rows = state.monitors.results(monitor_id(id)?, limit, bounds, cursor.as_deref()).await?;
     Ok(Json(rows.into()))
 }
 
@@ -483,8 +486,9 @@ pub(crate) async fn publish_rebuild(
     ))
 }
 
-#[utoipa::path(get, path = "/monitors/{id}/revisions/{revision}/results", tag = "results", params(("id"=u64,Path),("revision"=u64,Path), ResultsQuery),
-    responses((status=OK,description="Pinned physical revision or original stored export",body=MonitorResults),
+#[utoipa::path(get, path = "/monitors/{id}/revisions/{revision}/results", tag = "results",
+    params(("id"=u64,Path),("revision"=u64,Path),("publication"= Option<bool>,Query,description="Pin the export to the revision switch boundary"), ResultsQuery),
+    responses((status=OK,description="Physical revision results. publication=true exports the immutable prefix through the revision switch.",body=MonitorResults),
     (status=BAD_REQUEST,description="Invalid query parameter",body=ErrorResponse),(status=CONFLICT,description="Stale pagination cursor",body=ErrorResponse),
     (status=NOT_FOUND,description="Unknown monitor revision",body=ErrorResponse)))]
 pub(crate) async fn revision_results(
@@ -493,21 +497,18 @@ pub(crate) async fn revision_results(
     query: Result<Query<ResultsQuery>, axum::extract::rejection::QueryRejection>,
 ) -> AppResult<Json<MonitorResults>> {
     let Query(query) = query.map_err(|error| AppError::BadRequest(error.body_text()))?;
+    let publication = query.publication.unwrap_or(false);
+    let (limit, bounds, cursor) = query.into_parts()?;
     Ok(Json(
         state
             .monitors
             .revision_results(
                 monitor_id(id)?,
                 monitor_id(revision)?,
-                PageLimit::new(query.limit),
-                ResultBounds {
-                    from_block: query.from_block,
-                    to_block: query.to_block,
-                    field: query.field,
-                    op: query.op,
-                    value: query.value,
-                },
-                query.cursor.as_deref(),
+                limit,
+                bounds,
+                cursor.as_deref(),
+                publication,
             )
             .await?
             .into(),

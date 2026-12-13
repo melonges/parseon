@@ -228,9 +228,7 @@ impl MonitorService {
         let target = if let Some(signature) = command.signature.as_deref() {
             parse_target(command.address, signature)?
         } else {
-            if command.filter.is_some()
-                || command.decode_policy != crate::monitor::DecodePolicy::Strict
-            {
+            if command.decode_policy != crate::monitor::DecodePolicy::Strict {
                 return Err(invalid("address activity does not accept ABI options"));
             }
             Target::AddressActivity(command.address)
@@ -521,11 +519,14 @@ pub(crate) fn manifest_identity(
 }
 
 pub fn preview_filter(command: PreviewFilter) -> anyhow::Result<FilterPreview> {
-    let address = match &command.sample {
-        filter::FilterSample::Call { to, .. } => *to,
-        filter::FilterSample::Event { emitter, .. } => *emitter,
+    let target = match (&command.sample, command.signature.as_deref()) {
+        (filter::FilterSample::Call { to, .. }, Some(signature)) => parse_target(*to, signature)?,
+        (filter::FilterSample::Event { emitter, .. }, Some(signature)) => {
+            parse_target(*emitter, signature)?
+        }
+        (filter::FilterSample::Activity { address, .. }, None) => Target::AddressActivity(*address),
+        _ => return Err(invalid("provide a signature for call and event samples only")),
     };
-    let target = parse_target(address, &command.signature)?;
     filter::preview(&target, command.filter, command.sample)
         .map_err(|error| anyhow::Error::new(InvalidFilter(error.to_string())))
 }
@@ -577,7 +578,7 @@ mod tests {
         };
         let expression = serde_json::json!({"and":[{"field":"params.amounts","op":"eq","value":["2","3"]},{"field":"params.pair","op":"eq","value":hash}]});
         let preview = super::preview_filter(PreviewFilter {
-            signature: "event E(uint256[] amounts,uint256[2] indexed pair)".into(),
+            signature: Some("event E(uint256[] amounts,uint256[2] indexed pair)".into()),
             filter: serde_json::from_value(expression).unwrap(),
             sample,
         })

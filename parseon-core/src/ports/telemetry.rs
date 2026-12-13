@@ -10,6 +10,7 @@ pub struct ResultCounts {
 }
 
 pub trait Telemetry: Send + Sync {
+    fn record_backfill(&self, _chain: ChainId, _target: &'static str, _source: &'static str) {}
     fn rpc_credits(&self, _chain: ChainId, _units: u64, _reported_responses: u64) {}
     fn rpc_sent(&self, _chain: ChainId, _elements: usize, _json_bytes: usize) {}
     fn rpc_received(&self, _chain: ChainId, _json_bytes: usize) {}

@@ -93,11 +93,58 @@ For example, an upgrade in block 100, transaction 3, can change the indexed fiel
 
 ## Address activity
 
-Create a monitor or named manifest with `kind: "address_activity"`, `chain_id`, `address`, and optional inclusive `start_block` and `end_block`. The worker shares a full finalized block and its receipts across the address monitors covering that height. It checks each receipt against the transaction hash and index, the block identity and the positions of its logs before publishing coverage. A successful deployment has `to: null`. Pre-EIP-658 receipts with only a state root cannot establish execution status.
+Create a monitor or named manifest with `kind: "address_activity"`, `chain_id`, `address`, and optional inclusive `start_block` and `end_block`. The worker shares a full finalized block and its receipts across the address monitors covering that height. The RPC adapter tries whole-block receipts first, then requests transaction receipts in bounded batches if the whole set is unavailable. It uses individual requests for a single transaction or when the endpoint rejects batching. Empty blocks need no receipt requests. The worker checks each receipt against the transaction hash and index, the block identity and the positions of its logs before publishing coverage. A successful deployment has `to: null`. Pre-EIP-658 receipts with only a state root cannot establish execution status.
 
 Each matching transaction has one result containing `from`, nullable `to`, decimal `value_wei`, `succeeded`, `roles` and `logs`. For a reverted transaction, the value is the amount attempted. Top-level roles are `sender`, `recipient`, and `created_contract`. Each matching log records its emitter, topics, raw data, index, and roles. Anonymous or malformed logs emitted by the monitored address retain their raw data and have `token: null`.
 
 Recognized token layouts supply participant roles, decimal quantities or token IDs, and approval flags. `ApprovalForAll` uses the same event layout in ERC-721 and ERC-1155, so its standard is recorded as `erc721_or_erc1155`. [ERC-20](https://eips.ethereum.org/EIPS/eip-20), [ERC-721](https://eips.ethereum.org/EIPS/eip-721), [ERC-1155](https://eips.ethereum.org/EIPS/eip-1155).
+
+Set `filter` at monitor or manifest creation. This example keeps transactions in which the monitored wallet received a token from the given contract.
+
+```json
+{
+  "activity": {
+    "succeeded": true,
+    "token_log": {
+      "contract": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "event": "Transfer",
+      "role": "token_to"
+    }
+  }
+}
+```
+
+All supplied activity conditions must match. Use `role` for a role anywhere in the transaction, or `token_log` to require a recognized event and participant role within one log from the specified contract. A matched result retains its full ordered set of wallet-matching logs, even if only one qualified for the filter. Compose conditions with `and`, `or` and `not`. Optional `min_value_wei` and `max_value_wei` are inclusive decimal bounds on the attempted top-level native value. Include `succeeded: true` to require that the transaction executed successfully. New address activity results and their delivery records include `block_timestamp` in Unix seconds. Rebuild historical revisions to recover timestamps from their source.
+
+Preview the expression at `POST /filters/preview` using a sample with `kind: "address_activity"`, the monitored `address`, `block_number`, `tx_hash` and an `activity` object containing `from`, `to`, `succeeded`, `value_wei`, `roles` and `logs`. The sample can come from an existing result or be supplied by the caller.
+
+## Etherscan V2 historical backfills
+
+The default deployment uses JSON-RPC. To try Etherscan for sparse history, set `ETHERSCAN_API_KEY` in the server's environment and configure the following settings. Keep the key out of manifests and registered RPC URLs. The service sends chain IDs, target addresses, historical ranges and any selected event topics to Etherscan. Only enable this for data you are willing to share.
+
+| Environment variable | Default | Meaning |
+| --- | --- | --- |
+| `ETHERSCAN_CHAINS` | `1` | Comma-separated chain IDs covered by your [plan](https://docs.etherscan.io/supported-chains). Other chains stay on their configured sources. |
+| `ETHERSCAN_TARGETS` | `call,address` | Eligible monitor types. Include `event` to try historical log discovery. |
+| `ETHERSCAN_REQUESTS_PER_SECOND` | `3` | Request starts paced across all chains in this process. Divide the allowance across processes sharing a key. |
+| `ETHERSCAN_REQUESTS_PER_DAY` | `100000` | Daily request allowance. Set both limits to fit the [API quota](https://docs.etherscan.io/rate-limits) left after other uses of the same key. |
+| `ETHERSCAN_QUOTA_FILE` | unset | Optional dedicated, persistent JSON file for the daily UTC counter. Give the service a writable parent directory and use a separate path per key. Replicas sharing a file need working file locks. Without a file, usage is counted in memory until restart. |
+| `ETHERSCAN_PAGE_SIZE` | `1000` | Rows requested per page, from 1 through 1,000. |
+| `ETHERSCAN_URL` | `https://api.etherscan.io/v2/api` | The replay also accepts HTTP at `/v2/api` on IPv4 or IPv6 loopback. Use a dummy key there. Redirects are disabled. |
+
+Register a chain and its monitors as usual. RPC determines the finalized head. A complete backfill range must end at least 128 heights behind that head and Etherscan's reported head must be at least eight heights beyond the requested end. The most recent heights use RPC. Manifest `source` describes the planned strategy. The one-height `history_probe` still checks the registered RPC endpoint.
+
+**Calls and address activity.** For spans of at least 16 heights, all transaction targets sharing a span must be eligible. Parseon checks the [normal transaction list](https://docs.etherscan.io/api-reference/endpoint/txlist) in both directions for each address. Activity discovery also uses [ERC-20](https://docs.etherscan.io/api-reference/endpoint/tokentx), [ERC-721](https://docs.etherscan.io/api-reference/endpoint/tokennfttx) and [ERC-1155](https://docs.etherscan.io/api-reference/endpoint/token1155tx) feeds. RPC log filters independently cover arbitrary emissions, approvals and recognized token participant positions, including operators. Parseon verifies candidate transaction hashes and positions against RPC blocks. If at least one third of the heights have candidates, it uses the regular full scan.
+
+For sparse ranges the worker reads full RPC blocks at candidate heights, event hits and the range end. Call matches use canonical execution outcomes. Activity matches use complete validated receipts at those heights. Repeated transfers remain separate logs in one transaction result. The worker commits intervening empty spans with RPC boundary hashes and restarts at each monitor's first uncommitted height.
+
+**Events.** When selected, Etherscan takes precedence over SQD on allowlisted chains. Parseon pages [filtered logs](https://docs.etherscan.io/api-reference/endpoint/getlogs-address-topics) by address, signature, indexed topics and inclusive range. It checks for a missing suffix after the final hit and compares all matching logs at each hit height and the range end with RPC, including block hash, transaction position, log index and contents. Single-height pinned queries use RPC. The [local comparison](../benchmarks/replay/README.md#compare-etherscan-v2-with-rpc) shows the extra cost of verification on endpoints that already serve efficient ranged logs.
+
+**Coverage and limits.** The adapter bisects ranges on result limits and discards partial pages from a failed attempt. Each log query or account scan has a 64-request and 16 MiB response budget, with at most 8 MiB per response. A discovery attempt has a 30-second deadline. Quota exhaustion, unavailable quota files, lag, empty normal transaction or event scans, ambiguous pages, inconsistent identities and failed checks select a fresh RPC scan. RPC failures hold the affected cursor and finalized checkpoint conflicts suspend the chain.
+
+Opting in means trusting the explorer's index for completeness between verified hits. Consistent omissions from both transaction orderings or an entire interior log height can escape these checks. Leave the key unset for RPC-only indexing, or compare a pinned sample with an independent full scan before relying on an explorer for a workload.
+
+Each historical source selection logs the chain, range, target and source. Inspect `parseon_backfill_ranges_total` in `/metrics` with `target` set to `transactions` or `event` and `source` set to `etherscan-v2+rpc`, `json-rpc-fallback`, `json-rpc` or `sqd-finalized-events+rpc`. Retries count as further reads. Use the monitor coverage endpoint for committed progress.
 
 ## SQD historical event source
 
@@ -144,13 +191,18 @@ Metrics are exposed by eRPC on port `4001`. Its cache shape follows the [officia
 
 Use `from_block` and `to_block` for inclusive height bounds. Use `field`, `value` and optional `op` to filter by a named scalar ABI parameter. Equality (`eq`) is the default. Integer parameters support `gt`, `gte`, `lt` and `lte`. For example, `?field=amount&op=gte&value=1000000000000000000` keeps the full 256-bit precision. MongoDB schema version 2 backfills fixed-width numeric sort keys for existing rows before serving queries. Integers use decimal strings and binary values use hexadecimal. New rows include the block hash, source transaction index, publication generation and call sender or event emitter. Pre-upgrade rows retain their results and show null for previously unrecorded identity fields. PostgreSQL uses ordinal columns (`p0`, `p1`, …) in ABI schema order. Parameter names remain available through the monitor API.
 
+Use `tx_hash` to look up a transaction within either the current or a physical monitor revision. Use the URL-encoded `activity_filter` parameter to narrow an address activity export with the same expression accepted at monitor creation. Pass the same query parameters with every page cursor. The query evaluates the retained matches and leaves the monitor definition and delivery stream intact.
+
 Read the committed spans at `GET /monitors/{id}/coverage?limit=200`. Each span records the inclusive start and end, generation, end hash, end parent hash and commit ID. Continue with `after_block` set to the last `through_block`. Empty scans appear alongside scans with matches. For a database upgraded from an earlier release, coverage starts with the first new commit. A shadow rebuild can recover earlier coverage when its source still serves the interval.
 
 A filter on `topics.from` addresses the ABI-indexed parameter named `from`. A positive equality, alone or in a conjunction, restricts the candidate logs before ABI decoding. Use the same typed literal as for `params.from`. Logs outside this topic selection cannot create decoder exceptions for that monitor. An unscoped monitor sharing the same target still receives every candidate. Disjunctions, negations, non-indexed comparisons and the ordinary `params.*` filter use local evaluation. Parseon checks the full filter on every successfully decoded candidate.
 
 ## Webhook delivery
 
-Build with `webhook-sink` and configure `WEBHOOK_URL` and `WEBHOOK_SECRET`. Both storage adapters write the payload in the same transaction as the result and cursor. Deliveries are at least once and ordered within each destination, chain and monitor subscription. The version 2 envelope includes `operation`, `delivery_id`, subscription `sequence`, chain and monitor IDs, generation, block height/hash and a results array. Each result includes its source transaction index and hash. An event also carries its emitter and log index. A call carries its sender and recipient. An address activity result carries the same transaction details, roles and ordered matching logs as the results API, with the shared block identity in the envelope.
+Build with `webhook-sink` and configure `WEBHOOK_URL` and `WEBHOOK_SECRET`. Both storage adapters write the payload in the same transaction as the corresponding results and cursor or revision switch. Deliveries are at least once and ordered within each destination, chain and logical monitor subscription. The version 2 envelope includes `operation`, `delivery_id`, subscription `sequence`, `chain_id`, `monitor_id`, `generation`, `block_number` and `block_hash`.
+
+- An `apply` delivery has a `results` array. New jobs also include the physical `revision_id`. Each result includes its source transaction index and hash. An event also carries its emitter and log index. A call carries its sender and recipient. An address activity result carries the same transaction details, roles and ordered matching logs as the results API.
+- A `revision_changed` delivery includes `previous_revision_id` and `revision_id` for the physical revisions. Its block identity marks the last height covered at publication, and its generation is that of the new revision at the switch. Previously queued jobs retain their earlier sequence numbers. If retention cannot accommodate the notification, publication returns HTTP 409 and the switch rolls back. Retry after deliveries drain or increase `WEBHOOK_RETENTION_BYTES` if the notification cannot fit.
 
 Verify the lowercase hex HMAC-SHA256 in `X-Parseon-Signature` over the ASCII `X-Parseon-Timestamp`, a literal period and the exact HTTP body bytes. Check the timestamp against a short receiver-side clock window. Insert the delivery ID under a unique constraint and apply its effects in the same receiver transaction. Return a 2xx acknowledgement after that transaction commits. For example, with PostgreSQL:
 
@@ -166,6 +218,20 @@ Apply effects only when this statement returns the ID. A lost acknowledgement ca
 `WEBHOOK_RETENTION_BYTES` defaults to 256 MiB of serialized payload per subscription. A full subscription makes the result transaction roll back and backfill resume once capacity returns. Total disk use depends on the number of subscriptions and database overhead. Delivery jobs survive monitor deletion. Changing the destination URL selects a separate queue. Reuse the original URL to drain its backlog.
 
 Worker polls reload cursor, enablement and completion state from storage. Each storage adapter shares compiled ABI targets and filters across both lanes for the active monitor generations. A poll reuses the lane’s decoder index while its ordered monitor IDs and generations match. The Prometheus counter `parseon_monitor_index_total` counts polls by chain and `reused` or `rebuilt` result.
+
+### Synchronizing a copy after a revision switch
+
+A consumer using webhooks as notifications can record and acknowledge a revision switch with its normal delivery ID deduplication. A consumer maintaining a copy can fetch `GET /monitors/{id}/revisions/{revision_id}/results?publication=true&limit=200` and verify that the watermark matches the switch. Pass each `next_cursor` with the same query parameters. This endpoint keeps the result set and watermark fixed at publication while the revision advances, pauses or becomes inactive. The previous revision remains readable through its own physical results route.
+
+Stage each page and its next cursor in one transaction. When the export is complete, replace the previous results through the switch, save the new revision and record the delivery ID and sequence atomically. Acknowledge the notification after committing the replacement. Parseon holds later deliveries in the same subscription until then.
+
+The [SQLite reference receiver](../examples/webhook_receiver.py) starts at sequence one for a new subscription. Start it before indexing to collect all history. A subscription created after indexing has begun receives subsequent deliveries and can synchronize historical results at the next revision switch. Configure Parseon's `WEBHOOK_URL` as `http://127.0.0.1:8090/webhook` and set the same `WEBHOOK_SECRET` for both processes. Set the receiver's `PARSEON_API_TOKEN` to a reader credential if the results API requires authentication.
+
+```sh
+python3 examples/webhook_receiver.py --api http://127.0.0.1:8080 --db receiver.sqlite
+```
+
+For an interrupted export, restart the receiver with the same SQLite database. Parseon redelivers the switch and the receiver continues from the committed cursor. Incomplete exports return HTTP 503 to request a retry. Preserve the receiver database and Parseon's results signing key in backups. Keep the physical revision available until the consumer has acknowledged the switch. If an operator restores the data with a different results signing key, delete the pending export and its staged rows together in one receiver transaction. Parseon retries the notification and the receiver restarts that export from the first page.
 
 ### Backfill limits and retries
 

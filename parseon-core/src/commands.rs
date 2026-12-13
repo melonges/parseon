@@ -28,7 +28,7 @@ pub struct CreateMonitor {
 
 #[derive(Debug, Clone)]
 pub struct PreviewFilter {
-    pub signature: String,
+    pub signature: Option<String>,
     pub filter: FilterExpression,
     pub sample: FilterSample,
 }
@@ -80,6 +80,10 @@ pub struct ResultBounds {
     pub field: Option<String>,
     pub op: Option<ResultOperator>,
     pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_hash: Option<crate::TxHash>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_filter: Option<FilterExpression>,
 }
 
 #[derive(Debug, Clone)]
@@ -89,6 +93,7 @@ pub struct ResultQuery {
     pub to_block: u64,
     pub after: Option<ResultPosition>,
     pub filter: Option<ResultFilter>,
+    pub tx_hash: Option<crate::TxHash>,
 }
 
 #[cfg(test)]

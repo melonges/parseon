@@ -379,6 +379,9 @@ pub(crate) async fn query_results(
         .push_bind(pg_types::to_i64(query.from_block, "from block")?)
         .push(" AND ")
         .push_bind(pg_types::to_i64(query.to_block, "to block")?);
+    if let Some(tx_hash) = query.tx_hash {
+        qb.push(" AND tx_hash = ").push_bind(tx_hash.to_vec());
+    }
     let order = if kind == "event" { "log_index" } else { "transaction_index" };
     if let Some(after) = query.after {
         qb.push(" AND (block_number,")

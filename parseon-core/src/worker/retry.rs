@@ -80,7 +80,32 @@ impl RangeRetries {
         (now >= failure.retry_at).then_some(failure.prefix_end.map_or(to, |end| end.min(to)))
     }
 
-    pub(super) fn fail(
+    pub(super) fn record_failures(
+        &mut self,
+        failures: impl Iterator<Item = (Vec<usize>, anyhow::Error)>,
+        monitors: &[Arc<Monitor>],
+        progress: &[Progress],
+        to: BlockNumber,
+        interval: Duration,
+    ) {
+        for (members, error) in failures {
+            let message = Arc::<str>::from(crate::status::safe_error_message(&error));
+            let retention_height = error
+                .downcast_ref::<crate::ports::sink::RetentionExceeded>()
+                .map(|failure| failure.block_number);
+            for i in members {
+                let monitor = &monitors[i];
+                let next = Cursor(progress[i].cursor).next(monitor.start_block);
+                if let Some(range) = BlockRange::new(next, to)
+                    && affects_monitor(&error, monitor)
+                {
+                    self.fail(monitor, range, interval, Arc::clone(&message), retention_height);
+                }
+            }
+        }
+    }
+
+    fn fail(
         &mut self,
         monitor: &Monitor,
         range: BlockRange,

@@ -68,6 +68,7 @@ curl -fsS "$api/monitors/$id/results?limit=1" | jq '.results[0]'
   "logs": [],
   "tx_hash": "0x21b8532d57997dc3a2a9a7417347fbab5efbea6c261e992e07dd95b3b1c65baa",
   "block_number": 7,
+  "block_timestamp": 1700000007,
   "block_hash": "0xedbbffe974ae271801e25c2e62818a1ebd091c292de0a40358970c7d90509236",
   "transaction_index": 0,
   "generation": 0
@@ -83,6 +84,8 @@ Pass the page's `next_cursor` as `cursor` to read older transactions at the same
 ## Adapters
 
 Parseon supports compile-time PostgreSQL or MongoDB storage, direct JSON-RPC endpoints including full eRPC gateway routes, a configurable in-memory block cache, and an optional transactional webhook outbox with signed, ordered retries.
+
+For sparse historical calls and address activity, set `ETHERSCAN_API_KEY` and allowlist chain IDs in `ETHERSCAN_CHAINS`. The [Etherscan V2 adapter](./docs/adapters.md#etherscan-v2-historical-backfills) discovers candidate blocks. The registered RPC endpoint provides finality, canonical transactions, receipts and live indexing. Historical events have a separate opt-in.
 
 ```text
 parseon-server

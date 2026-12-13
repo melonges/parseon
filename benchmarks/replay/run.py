@@ -312,6 +312,9 @@ def benchmark(args):
             status = http(api + "/deliveries")
             if dead["http_status"] != 422 or status["blocked_subscriptions"] != 1 or not status["oldest_enqueued_at"] or status["pending_deliveries"] != len(corpus.by_block):
                 raise AssertionError(f"incorrect dead-letter status: {status}, {dead}")
+            if not re.search(r"^parseon_webhook_oldest_pending_timestamp_seconds [1-9]\d*$",
+                             http(api + "/metrics"), re.M):
+                raise AssertionError("pending delivery timestamp metric is missing")
             pre_monitor = http(route)
             pre_page = http(f"{route}/results?limit=7")
             stop()
@@ -333,6 +336,8 @@ def benchmark(args):
                 until(lambda: http(api + "/deliveries")["pending_deliveries"] == 0, 10, "draining acknowledgements")
                 if http(api + "/deliveries") != dict(pending_deliveries=0, pending_bytes=0, blocked_subscriptions=0, oldest_enqueued_at=None):
                     raise AssertionError("acknowledged queue still reports outstanding work")
+                if "parseon_webhook_oldest_pending_timestamp_seconds 0\n" not in http(api + "/metrics"):
+                    raise AssertionError("empty queue did not clear the pending delivery timestamp")
                 if rejected[0] != deliveries[0] or [d["sequence"] for d in deliveries] != list(range(1, len(deliveries)+1)):
                     raise AssertionError("redrive changed delivery identity or subscription order")
             delivered = [dict(kind=result["kind"], tx_hash=result["tx_hash"], log_index=result["log_index"],

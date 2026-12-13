@@ -29,6 +29,7 @@ async fn main() -> anyhow::Result<()> {
 
 async fn serve(config: config::Config) -> anyhow::Result<()> {
     let access = Arc::new(api::access::Access::new(&config.management, config.server.http_listen)?);
+    let etherscan = config.etherscan.build()?;
 
     init_logging(&config.server.rust_log);
     tracing::info!("starting parseon");
@@ -78,6 +79,7 @@ async fn serve(config: config::Config) -> anyhow::Result<()> {
     let telemetry = Arc::new(metrics::Metrics::default());
     let source_factory = Arc::new(parseon_rpc::JsonRpcBlockSourceFactory::new(
         parseon_rpc::RpcConfig {
+            etherscan,
             credit_count_header: config.rpc.credit_count_header.clone(),
             sqd_archive: config.rpc.sqd_archive,
             sqd_overlap: config.rpc.sqd_overlap_blocks,

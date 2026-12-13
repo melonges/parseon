@@ -46,6 +46,13 @@ impl From<anyhow::Error> for AppError {
                 RegistryError::Conflict(_) => Self::Conflict(registry.to_string()),
             };
         }
+        if let Some(retention) =
+            error.downcast_ref::<parseon_core::ports::sink::RetentionExceeded>()
+        {
+            return Self::Conflict(format!(
+                "{retention}. Retry after the queue drains or raise WEBHOOK_RETENTION_BYTES."
+            ));
+        }
         if let Some(filter) = error.downcast_ref::<parseon_core::services::InvalidFilter>() {
             return Self::InvalidFilter(filter.to_string());
         }

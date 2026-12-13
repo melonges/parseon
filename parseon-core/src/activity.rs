@@ -6,6 +6,7 @@ use alloy::sol_types::SolValue;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
+use crate::filter::{FilterContext, FilterError};
 use crate::monitor::{ActivationPosition, Monitor};
 use crate::ports::BlockSource;
 use crate::worker::budget::{Budget, log_bytes};
@@ -21,6 +22,14 @@ alloy::sol! {
     event TransferSingle(address,address,address,uint256,uint256);
     event TransferBatch(address,address,address,uint256[],uint256[]);
 }
+
+pub const TOKEN_EVENT_TOPICS: [B256; 5] = [
+    Transfer::SIGNATURE_HASH,
+    Approval::SIGNATURE_HASH,
+    ApprovalForAll::SIGNATURE_HASH,
+    TransferSingle::SIGNATURE_HASH,
+    TransferBatch::SIGNATURE_HASH,
+];
 
 #[derive(Debug, Clone)]
 pub struct SourceReceipt {
@@ -92,6 +101,8 @@ pub struct AddressActivity {
     pub to: Option<Address>,
     pub value_wei: String,
     pub succeeded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_timestamp: Option<u64>,
     pub roles: BTreeSet<Role>,
     pub logs: Vec<ActivityLog>,
 }
@@ -132,6 +143,129 @@ pub struct TokenEvent {
     pub values: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approved: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActivityCriteria {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub succeeded: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<Role>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_value_wei: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_value_wei: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_log: Option<TokenLogCriteria>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenLogCriteria {
+    pub contract: Address,
+    pub event: String,
+    pub role: Role,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActivityFilter {
+    succeeded: Option<bool>,
+    role: Option<Role>,
+    min: Option<U256>,
+    max: Option<U256>,
+    token_log: Option<TokenLogCriteria>,
+}
+
+impl ActivityFilter {
+    pub(crate) fn prepare(
+        mut criteria: ActivityCriteria,
+        path: &str,
+    ) -> Result<(ActivityCriteria, Self), FilterError> {
+        let min = criteria
+            .min_value_wei
+            .as_ref()
+            .map(|value| parse_wei(value, &format!("{path}/min_value_wei")))
+            .transpose()?;
+        let max = criteria
+            .max_value_wei
+            .as_ref()
+            .map(|value| parse_wei(value, &format!("{path}/max_value_wei")))
+            .transpose()?;
+        if min.zip(max).is_some_and(|(min, max)| min > max) {
+            return Err(FilterError::at(path, "min_value_wei exceeds max_value_wei"));
+        }
+        if let Some(log) = &criteria.token_log {
+            use Role::{
+                TokenApproved, TokenFrom, TokenOperator, TokenOwner, TokenSpender, TokenTo,
+            };
+            let valid = match log.event.as_str() {
+                "Transfer" => matches!(log.role, TokenFrom | TokenTo),
+                "TransferSingle" | "TransferBatch" => {
+                    matches!(log.role, TokenFrom | TokenTo | TokenOperator)
+                }
+                "Approval" => matches!(log.role, TokenOwner | TokenSpender | TokenApproved),
+                "ApprovalForAll" => matches!(log.role, TokenOwner | TokenOperator),
+                _ => false,
+            };
+            if !valid {
+                return Err(FilterError::at(path, "unsupported token event and participant role"));
+            }
+        }
+        if criteria.succeeded.is_none()
+            && criteria.role.is_none()
+            && min.is_none()
+            && max.is_none()
+            && criteria.token_log.is_none()
+        {
+            return Err(FilterError::at(path, "provide at least one activity condition"));
+        }
+        criteria.min_value_wei = min.map(|value| value.to_string());
+        criteria.max_value_wei = max.map(|value| value.to_string());
+        let filter = Self {
+            succeeded: criteria.succeeded,
+            role: criteria.role,
+            min,
+            max,
+            token_log: criteria.token_log.clone(),
+        };
+        Ok((criteria, filter))
+    }
+
+    pub(crate) fn matches(
+        &self,
+        address: Address,
+        activity: &AddressActivity,
+    ) -> Result<bool, FilterError> {
+        if self.succeeded.is_some_and(|value| value != activity.succeeded)
+            || self.role.is_some_and(|role| !activity.roles.contains(&role))
+        {
+            return Ok(false);
+        }
+        if self.min.is_some() || self.max.is_some() {
+            let value = parse_wei(&activity.value_wei, "/sample/value_wei")?;
+            if self.min.is_some_and(|min| value < min) || self.max.is_some_and(|max| value > max) {
+                return Ok(false);
+            }
+        }
+        Ok(self.token_log.as_ref().is_none_or(|wanted| {
+            activity.logs.iter().any(|log| {
+                log.emitter == wanted.contract
+                    && log.token.as_ref().is_some_and(|token| {
+                        token.event == wanted.event
+                            && token.participants.get(&wanted.role) == Some(&address)
+                    })
+            })
+        }))
+    }
+}
+
+pub(crate) fn parse_wei(value: &str, path: &str) -> Result<U256, FilterError> {
+    let invalid = || FilterError::at(path, "expected an unsigned 256-bit decimal wei value");
+    if value.is_empty() || value.len() > 78 || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    U256::from_str_radix(value, 10).map_err(|_| invalid())
 }
 
 fn participant(word: &B256) -> Option<Address> {
@@ -289,13 +423,21 @@ pub(crate) fn decode<'a>(
                 to: tx.to,
                 value_wei: tx.value.to_string(),
                 succeeded: receipt.outcome.succeeded,
+                block_timestamp: Some(block.timestamp),
                 roles: matched.roles,
                 logs: matched.logs,
             };
             let size =
                 serde_json::to_vec(&activity)?.len().saturating_add(size_of::<ActivityRecord>());
             for monitor in &targets[&address] {
-                if monitor.activation.contains(position) {
+                if monitor.activation.contains(position)
+                    && monitor.filter.evaluate(FilterContext::Activity {
+                        address,
+                        block_number: block.number,
+                        tx_hash: tx.hash,
+                        activity: &activity,
+                    })?
+                {
                     budget.take(size)?;
                     results.push(DecodedResult::AddressActivity(ActivityRecord {
                         monitor_id: monitor.id,

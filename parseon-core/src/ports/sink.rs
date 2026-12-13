@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use crate::ports::BlockCommit;
+use crate::ports::{BlockCommit, MonitorRecord};
 use crate::{Address, B256, BlockNumber, ChainId, DecodedResult, MonitorId, Target, TxHash, Url};
 
 pub trait Sink: Send + Sync {
@@ -48,13 +48,59 @@ pub struct SinkBatch {
     pub generation: i64,
     pub block_number: BlockNumber,
     pub block_hash: B256,
-    pub results: Vec<SinkResult>,
+    #[serde(flatten)]
+    content: SinkContent,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum SinkContent {
+    RevisionChanged {
+        previous_revision_id: u64,
+        revision_id: u64,
+    },
+    Apply {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision_id: Option<u64>,
+        results: Vec<SinkResult>,
+    },
+}
+
+impl SinkContent {
+    const fn operation(&self) -> &'static str {
+        match self {
+            Self::RevisionChanged { .. } => "revision_changed",
+            Self::Apply { .. } => "apply",
+        }
+    }
 }
 
 impl SinkBatch {
+    pub fn revision_changed(
+        logical_id: MonitorId,
+        source: &MonitorRecord,
+        shadow: &MonitorRecord,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            chain_id: shadow.chain.id,
+            monitor_id: logical_id.get(),
+            generation: shadow.generation,
+            block_number: shadow
+                .cursor
+                .ok_or_else(|| anyhow::anyhow!("revision has no publication height"))?,
+            block_hash: shadow
+                .cursor_hash
+                .ok_or_else(|| anyhow::anyhow!("revision has no publication hash"))?,
+            content: SinkContent::RevisionChanged {
+                previous_revision_id: source.id.get(),
+                revision_id: shadow.id.get(),
+            },
+        })
+    }
+
     pub fn from_commit(commit: &BlockCommit) -> anyhow::Result<Vec<Self>> {
         let monitors = commit.monitors.iter().map(|m| (m.id, m)).collect::<HashMap<_, _>>();
-        let mut batches = BTreeMap::<(MonitorId, BlockNumber), Self>::new();
+        let mut batches = BTreeMap::new();
         for row in &commit.results {
             let (id, number, hash) = match row {
                 DecodedResult::AddressActivity(a) => (a.monitor_id, a.block_number, a.block_hash),
@@ -88,18 +134,23 @@ impl SinkBatch {
                 },
                 _ => anyhow::bail!("result kind disagrees with monitor"),
             };
-            let batch = batches.entry((id, number)).or_insert_with(|| Self {
+            let (block_hash, _, _, results) = batches
+                .entry((id, number))
+                .or_insert_with(|| (hash, subscription, monitor.generation, Vec::new()));
+            anyhow::ensure!(*block_hash == hash, "results from different branches");
+            results.push(value);
+        }
+        Ok(batches
+            .into_iter()
+            .map(|((id, block_number), (block_hash, subscription, generation, results))| Self {
                 chain_id: commit.chain.id,
                 monitor_id: subscription.get(),
-                generation: monitor.generation,
-                block_number: number,
-                block_hash: hash,
-                results: Vec::new(),
-            });
-            anyhow::ensure!(batch.block_hash == hash, "results from different branches");
-            batch.results.push(value);
-        }
-        Ok(batches.into_values().collect())
+                generation,
+                block_number,
+                block_hash,
+                content: SinkContent::Apply { revision_id: Some(id.get()), results },
+            })
+            .collect())
     }
 }
 
@@ -140,11 +191,22 @@ pub struct Delivery {
 impl Delivery {
     #[must_use]
     pub fn envelope(&self) -> serde_json::Value {
-        serde_json::json!({
-            "version": 2, "operation": "apply", "delivery_id": format!("{}/{}", self.subscription, self.sequence),
-            "sequence": self.sequence, "chain_id": self.payload.chain_id, "monitor_id": self.payload.monitor_id,
-            "generation": self.payload.generation, "block_number": self.payload.block_number,
-            "block_hash": self.payload.block_hash, "results": self.payload.results
+        #[derive(Serialize)]
+        struct Envelope<'a> {
+            version: u8,
+            operation: &'static str,
+            delivery_id: String,
+            sequence: i64,
+            #[serde(flatten)]
+            payload: &'a SinkBatch,
+        }
+
+        serde_json::json!(Envelope {
+            version: 2,
+            operation: self.payload.content.operation(),
+            delivery_id: format!("{}/{}", self.subscription, self.sequence),
+            sequence: self.sequence,
+            payload: &self.payload,
         })
     }
 }
@@ -186,4 +248,69 @@ pub trait Outbox: Send + Sync {
         subscription: &str,
         sequence: i64,
     ) -> anyhow::Result<bool>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_apply_jobs_keep_their_envelope() {
+        let payload = serde_json::json!({
+            "chain_id": 1,
+            "monitor_id": 7,
+            "generation": 2,
+            "block_number": 10,
+            "block_hash": B256::ZERO,
+            "results": []
+        });
+        let job = Delivery {
+            subscription: "chain-monitor".to_owned(),
+            sequence: 3,
+            lease: 1,
+            attempts: 1,
+            payload: serde_json::from_value(payload.clone()).unwrap(),
+        };
+        let mut expected = payload;
+        expected["version"] = serde_json::json!(2);
+        expected["delivery_id"] = serde_json::json!("chain-monitor/3");
+        expected["sequence"] = serde_json::json!(3);
+        expected["operation"] = serde_json::json!("apply");
+        assert_eq!(job.envelope(), expected);
+    }
+
+    #[test]
+    fn revision_change_payload_round_trips_without_apply_results() {
+        let payload = SinkBatch {
+            chain_id: 1,
+            monitor_id: 7,
+            generation: 1,
+            block_number: 4,
+            block_hash: B256::with_last_byte(4),
+            content: SinkContent::RevisionChanged { previous_revision_id: 7, revision_id: 8 },
+        };
+        let job = Delivery {
+            subscription: "chain-monitor".to_owned(),
+            sequence: 5,
+            lease: 1,
+            attempts: 1,
+            payload: serde_json::from_str(&serde_json::to_string(&payload).unwrap()).unwrap(),
+        };
+        assert_eq!(
+            job.envelope(),
+            serde_json::json!({
+                "version": 2,
+                "operation": "revision_changed",
+                "delivery_id": "chain-monitor/5",
+                "sequence": 5,
+                "chain_id": 1,
+                "monitor_id": 7,
+                "previous_revision_id": 7,
+                "revision_id": 8,
+                "generation": 1,
+                "block_number": 4,
+                "block_hash": B256::with_last_byte(4)
+            })
+        );
+    }
 }

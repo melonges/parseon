@@ -180,6 +180,7 @@ fn benchmark_sharing(c: &mut Criterion) {
         hash: B256::ZERO,
         parent_hash: B256::ZERO,
         number: 1,
+        timestamp: 1,
         transactions: (0..=u8::MAX)
             .cycle()
             .take(1_000)

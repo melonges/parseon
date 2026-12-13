@@ -892,9 +892,21 @@ impl MonitorRepository for MongoStorage {
         let promoted = doc! {"$set":{"definition.published":true,"enabled":source.enabled,
         "completed":source.completed,"end_block":end},"$currentDate":{"updated_at":true}};
         let monitors = self.database.collection::<Document>("monitors");
+        let outbox = self
+            .outbox
+            .map(|config| {
+                Ok::<_, anyhow::Error>((
+                    config,
+                    parseon_core::ports::SinkBatch::revision_changed(logical_id, source, shadow)?,
+                ))
+            })
+            .transpose()?;
+        let db = self.database.clone();
         self.transaction(move |session| {
             let monitors = monitors.clone();
             let (old, staged, promoted) = (old.clone(), staged.clone(), promoted.clone());
+            let outbox = outbox.clone();
+            let db = db.clone();
             Box::pin(async move {
                 let switched = monitors
                     .update_one(
@@ -915,6 +927,9 @@ impl MonitorRepository for MongoStorage {
                         && activated.matched_count == 1,
                     RegistryError::Conflict("monitor changed during verification")
                 );
+                if let Some((config, change)) = outbox {
+                    crate::outbox::enqueue(&db, session, config, &change).await?;
+                }
                 Ok(())
             })
         })
@@ -1172,6 +1187,9 @@ impl ResultRepository for MongoStorage {
         };
         let (mut filter, sort) = result_query(to_i64(monitor.id.get(), "monitor id")?, kind)?;
         filter.insert("block_number", doc! { "$gte":to_i64(query.from_block,"from block")?, "$lte":to_i64(query.to_block,"to block")? });
+        if let Some(tx_hash) = query.tx_hash {
+            filter.insert("tx_hash", format!("{tx_hash:#x}"));
+        }
         if let Some(after) = query.after {
             let field = if kind == "event" { "log_index" } else { "transaction_index" };
             let block = to_i64(after.block_number, "after block")?;
@@ -1831,6 +1849,7 @@ mod tests {
                         tx_hash: B256::repeat_byte(3),
                     }),
                     filter: None,
+                    tx_hash: None,
                 },
             )
             .await
@@ -1851,7 +1870,8 @@ mod tests {
                         from_block: 0,
                         to_block: 100,
                         after: None,
-                        filter: None
+                        filter: None,
+                        tx_hash: None,
                     }
                 )
                 .await
@@ -2056,7 +2076,8 @@ mod tests {
                         from_block: 0,
                         to_block: 100,
                         after: None,
-                        filter: None
+                        filter: None,
+                        tx_hash: None,
                     }
                 )
                 .await

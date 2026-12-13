@@ -95,7 +95,7 @@ struct Backoff {
     failures: u32,
 }
 
-fn retry_after(value: &str) -> Option<Duration> {
+pub(crate) fn retry_after(value: &str) -> Option<Duration> {
     value.parse().map(Duration::from_secs).ok().or_else(|| {
         httpdate::parse_http_date(value)
             .ok()
@@ -120,6 +120,7 @@ impl RotatingHttp {
 
         let http = self.inner.read().clone();
         let elements = request.len();
+        let is_batch = matches!(request, RequestPacket::Batch(_));
         let headers = request.headers();
         let body = request.serialize().map_err(TransportError::ser_err)?;
         if let Some(chain) = chain {
@@ -183,13 +184,26 @@ impl RotatingHttp {
                 *gate = Backoff::default();
             }
         }
-        if !status.is_success() && !packet.as_ref().is_ok_and(ResponsePacket::is_error) {
+        if !status.is_success()
+            && (throttled
+                || matches!(status.as_u16(), 401 | 403)
+                || !packet.as_ref().is_ok_and(ResponsePacket::is_error))
+        {
             return Err(TransportErrorKind::http_error(
                 status.as_u16(),
                 "RPC HTTP request failed".into(),
             ));
         }
-        packet.map_err(|error| TransportError::deser_err(error, "invalid RPC response"))
+        let packet =
+            packet.map_err(|error| TransportError::deser_err(error, "invalid RPC response"))?;
+        if is_batch
+            && let ResponsePacket::Single(response) = &packet
+            && response.id.is_none()
+            && let Some(error) = response.payload.as_error()
+        {
+            return Err(TransportError::ErrorResp(error.clone()));
+        }
+        Ok(packet)
     }
 }
 
@@ -210,33 +224,69 @@ impl Service<RequestPacket> for RotatingHttp {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+
     use super::{RotatingHttp, Url};
     use alloy::transports::http::reqwest::Client;
+
+    fn read_request(socket: &TcpStream) -> serde_json::Value {
+        let mut reader = BufReader::new(socket);
+        let mut size = 0;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            assert!(!line.is_empty(), "unexpected end of request headers");
+            if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                size = value.trim().parse().unwrap();
+            }
+        }
+        let mut request = vec![0; size];
+        reader.read_exact(&mut request).unwrap();
+        serde_json::from_slice(&request).unwrap()
+    }
+
+    #[tokio::test]
+    async fn surfaces_an_unmatched_batch_rejection_as_an_rpc_error() {
+        use alloy::providers::Provider;
+        use alloy::rpc::client::BatchRequest;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let request = read_request(&socket);
+            assert_eq!(request.as_array().unwrap().len(), 2);
+            let body = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}"#;
+            write!(socket, "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let (source, _) = crate::provider::build(
+            &endpoint,
+            None,
+            std::sync::Arc::new(parseon_core::ports::NoopTelemetry),
+        )
+        .unwrap();
+        let mut batch = BatchRequest::new(source.client());
+        let _first = batch.add_call::<_, String>("eth_chainId", &()).unwrap();
+        let _second = batch.add_call::<_, String>("eth_chainId", &()).unwrap();
+        let error = batch.send().await.unwrap_err();
+
+        assert_eq!(error.as_error_resp().unwrap().code, -32600);
+        server.join().unwrap();
+    }
 
     #[tokio::test]
     async fn honors_http_retry_after_across_requests() {
         use alloy::providers::Provider;
-        use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
         let server = std::thread::spawn(move || {
             for attempt in 0..2 {
                 let (mut socket, _) = listener.accept().unwrap();
-                let mut reader = BufReader::new(&socket);
-                let mut size = 0;
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if line == "\r\n" {
-                        break;
-                    }
-                    if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
-                        size = value.trim().parse().unwrap();
-                    }
-                }
-                let mut request = vec![0; size];
-                reader.read_exact(&mut request).unwrap();
-                let request: serde_json::Value = serde_json::from_slice(&request).unwrap();
+                let request = read_request(&socket);
                 let (status, body) = if attempt == 0 {
                     ("429 Too Many Requests\r\nRetry-After: 1", "throttled".into())
                 } else {

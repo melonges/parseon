@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use alloy::primitives::{Address, B256};
@@ -106,7 +106,25 @@ impl IndexStorage for MultiMonitorStorage {
     }
 
     async fn load_monitors(&self, chain: Chain) -> anyhow::Result<Vec<Monitor>> {
-        Ok(self.monitors.iter().filter(|monitor| monitor.chain == chain).cloned().collect())
+        let commits = self.commits.lock().unwrap();
+        Ok(self
+            .monitors
+            .iter()
+            .filter(|monitor| monitor.chain == chain)
+            .cloned()
+            .map(|mut monitor| {
+                if let Some(last) = commits
+                    .iter()
+                    .rev()
+                    .find(|commit| commit.monitors.iter().any(|member| member.id == monitor.id))
+                {
+                    monitor.cursor = Cursor(Some(last.boundary.number));
+                    monitor.cursor_hash = Some(last.boundary.hash);
+                    monitor.completed = monitor.end_block == monitor.cursor.0;
+                }
+                monitor
+            })
+            .collect())
     }
 
     async fn commit_block(&self, commit: &BlockCommit) -> anyhow::Result<()> {
@@ -160,14 +178,125 @@ struct UnsupportedFinalizedSource;
 struct PendingSource;
 
 #[derive(Default)]
+struct MixedReceiptSource {
+    missing: AtomicBool,
+    conflicting_log: bool,
+}
+
+impl MixedReceiptSource {
+    fn hash(height: BlockNumber) -> B256 {
+        B256::repeat_byte(u8::try_from(height).unwrap())
+    }
+
+    fn log(height: BlockNumber) -> crate::SourceLog {
+        crate::SourceLog {
+            block_number: Some(height),
+            block_hash: Self::hash(height),
+            transaction_hash: Some(Self::hash(height)),
+            transaction_index: 0,
+            log_index: Some(0),
+            address: Address::repeat_byte(1),
+            topics: vec![B256::repeat_byte(2)],
+            data: Vec::new().into(),
+            removed: false,
+        }
+    }
+}
+
+#[async_trait]
+impl BlockSource for MixedReceiptSource {
+    async fn chain_id(&self) -> anyhow::Result<u64> {
+        Ok(1)
+    }
+
+    async fn finalized_head(&self) -> anyhow::Result<BlockNumber> {
+        Ok(12)
+    }
+
+    async fn block_ref(
+        &self,
+        chain: Chain,
+        number: BlockNumber,
+    ) -> anyhow::Result<crate::BlockRef> {
+        Ok(crate::BlockRef {
+            chain,
+            number,
+            hash: Self::hash(number),
+            parent_hash: Self::hash(number - 1),
+        })
+    }
+
+    async fn fetch_block(&self, number: BlockNumber) -> anyhow::Result<SourceBlock> {
+        Ok(SourceBlock {
+            number,
+            timestamp: number,
+            hash: Self::hash(number),
+            parent_hash: Self::hash(number - 1),
+            transaction_count: 1,
+            transactions: vec![BlockTransaction {
+                transaction_index: 0,
+                hash: Self::hash(number),
+                from: Address::ZERO,
+                to: Some(Address::repeat_byte(1)),
+                input: Vec::new().into(),
+                value: alloy::primitives::U256::ZERO,
+            }],
+        })
+    }
+
+    async fn fetch_complete_receipts(
+        &self,
+        reference: crate::BlockRef,
+        _: &SourceBlock,
+    ) -> anyhow::Result<Vec<crate::activity::SourceReceipt>> {
+        anyhow::ensure!(
+            reference.number != 11 || !self.missing.load(Ordering::Relaxed),
+            "receipt missing at block 11"
+        );
+        Ok(vec![crate::activity::SourceReceipt {
+            outcome: ExecutionOutcome {
+                succeeded: true,
+                transaction_index: 0,
+                transaction_hash: Self::hash(reference.number),
+            },
+            contract_address: None,
+            logs: vec![Self::log(reference.number)],
+        }])
+    }
+
+    async fn fetch_execution_outcomes(
+        &self,
+        _: crate::BlockRef,
+        _: usize,
+        _: &[B256],
+    ) -> anyhow::Result<Vec<ExecutionOutcome>> {
+        unreachable!()
+    }
+
+    async fn fetch_logs(&self, query: LogQuery) -> anyhow::Result<Vec<crate::SourceLog>> {
+        Ok((query.range().start()..=query.range().end())
+            .map(|height| {
+                let mut log = Self::log(height);
+                if height == 11 && self.conflicting_log {
+                    log.block_hash = B256::ZERO;
+                }
+                log
+            })
+            .collect())
+    }
+}
+
+#[derive(Default)]
 struct RecordingLogSource {
     hash_after_query: Option<B256>,
     logs: Vec<crate::SourceLog>,
+    headers: AtomicUsize,
     ranges: Mutex<Vec<BlockRange>>,
     targets: Mutex<Vec<Vec<crate::ports::LogTarget>>>,
 }
 
 struct ParallelSource {
+    candidate: Option<u64>,
     head: BlockNumber,
     reads: AtomicUsize,
     current: AtomicUsize,
@@ -178,6 +307,7 @@ struct ParallelSource {
 impl ParallelSource {
     fn new(fail_at: Option<BlockNumber>) -> Self {
         Self {
+            candidate: None,
             head: 12,
             reads: AtomicUsize::new(0),
             current: AtomicUsize::new(0),
@@ -227,6 +357,7 @@ impl BlockSource for FakeSource {
     async fn fetch_block(&self, block_number: BlockNumber) -> anyhow::Result<SourceBlock> {
         Ok(SourceBlock {
             transaction_count: 0,
+            timestamp: block_number,
             hash: B256::ZERO,
             parent_hash: B256::ZERO,
             number: block_number,
@@ -257,6 +388,7 @@ impl BlockSource for CandidateSource {
     async fn fetch_block(&self, block_number: BlockNumber) -> anyhow::Result<SourceBlock> {
         Ok(SourceBlock {
             transaction_count: 4,
+            timestamp: block_number,
             hash: B256::ZERO,
             parent_hash: B256::ZERO,
             number: block_number,
@@ -371,6 +503,7 @@ impl BlockSource for RecordingLogSource {
         chain: Chain,
         number: BlockNumber,
     ) -> anyhow::Result<crate::BlockRef> {
+        self.headers.fetch_add(1, Ordering::SeqCst);
         let hash = if self.ranges.lock().unwrap().is_empty() {
             B256::ZERO
         } else {
@@ -409,6 +542,15 @@ impl BlockSource for RecordingLogSource {
 
 #[async_trait]
 impl BlockSource for ParallelSource {
+    async fn historical_transaction_blocks(
+        &self,
+        _: Chain,
+        _: BlockRange,
+        _: &[&Target],
+    ) -> anyhow::Result<Option<std::collections::BTreeSet<u64>>> {
+        Ok(self.candidate.map(|height| [height].into()))
+    }
+
     async fn chain_id(&self) -> anyhow::Result<u64> {
         Ok(1)
     }
@@ -436,6 +578,7 @@ impl BlockSource for ParallelSource {
         }
         Ok(SourceBlock {
             transaction_count: 0,
+            timestamp: block_number,
             hash: B256::ZERO,
             parent_hash: B256::ZERO,
             number: block_number,
@@ -675,6 +818,128 @@ fn call_monitor(id: u64) -> Monitor {
         enabled: true,
         filter: Filter::All.into(),
     }
+}
+
+fn mixed_monitors() -> MultiMonitorStorage {
+    let mut activity = call_monitor(7);
+    activity.target = Target::AddressActivity(Address::ZERO).into();
+    activity.end_block = Some(12);
+    let mut event = call_monitor(8);
+    event.target = Target::Event(EventTarget {
+        address: Address::repeat_byte(1),
+        topic0: B256::repeat_byte(2),
+        params: Vec::new(),
+    })
+    .into();
+    event.end_block = Some(12);
+    MultiMonitorStorage {
+        retained: None,
+        monitors: vec![activity, event],
+        commits: Mutex::default(),
+    }
+}
+
+async fn run_mixed(
+    source: &dyn BlockSource,
+    storage: &MultiMonitorStorage,
+) -> anyhow::Result<PollOutcome> {
+    run_once(
+        &WorkerConfig {
+            chain: Chain::new(1),
+            prepared_bytes: 64 << 20,
+            max_commit_rows: 1000,
+            batch_size: NonZeroU64::new(3).unwrap(),
+            block_concurrency: NonZeroUsize::new(2).unwrap(),
+            poll_interval: Duration::from_secs(30),
+        },
+        PollContext {
+            status: None,
+            storage,
+            source,
+            cache: &FakeCache::default(),
+            history_writes: None,
+            storage_writes: &Semaphore::new(1),
+            sink: &NoopSink,
+            telemetry: &NoopTelemetry,
+            cancel: &CancellationToken::new(),
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn sparse_coverage_stops_before_failed_candidates_and_restarts_at_the_gap() {
+    let storage = MultiMonitorStorage {
+        retained: None,
+        monitors: vec![call_monitor(7)],
+        commits: Mutex::default(),
+    };
+    let mut source = ParallelSource { candidate: Some(13), ..ParallelSource::new(Some(12)) };
+    assert!(run_mixed(&source, &storage).await.is_err());
+    assert!(storage.commits.lock().unwrap().is_empty());
+    source.candidate = Some(12);
+    assert!(run_mixed(&source, &storage).await.is_err());
+    assert_eq!(source.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(storage.load_monitors(Chain::new(1)).await.unwrap()[0].cursor, Cursor(Some(11)));
+    source.fail_at = None;
+    run_mixed(&source, &storage).await.unwrap();
+    let commits = storage.commits.lock().unwrap();
+    let intervals: Vec<_> = commits.iter().map(|c| (c.from_block, c.boundary.number)).collect();
+    assert_eq!(intervals, [(10, 11), (12, 12)]);
+    assert_eq!(source.reads.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn restores_receipt_dependent_progress_without_repeating_events() {
+    let source = MixedReceiptSource { missing: AtomicBool::new(true), ..Default::default() };
+    let storage = mixed_monitors();
+    for _ in 0..2 {
+        let error = run_mixed(&source, &storage).await.unwrap_err();
+        assert!(error.to_string().contains("receipt missing at block 11"));
+        let monitors = storage.load_monitors(Chain::new(1)).await.unwrap();
+        assert_eq!(monitors[0].cursor, Cursor(Some(10)));
+        assert_eq!(monitors[1].cursor, Cursor(Some(12)));
+        assert_eq!(monitors[1].cursor_hash, Some(MixedReceiptSource::hash(12)));
+    }
+
+    source.missing.store(false, Ordering::Relaxed);
+    assert_eq!(completed(run_mixed(&source, &storage).await.unwrap()).decoded, 2);
+    let clean = mixed_monitors();
+    assert_eq!(completed(run_mixed(&source, &clean).await.unwrap()).decoded, 6);
+    let results = |storage: &MultiMonitorStorage| {
+        let mut results: Vec<_> = storage
+            .commits
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|commit| &commit.results)
+            .map(|row| match row {
+                crate::DecodedResult::AddressActivity(row) => {
+                    (row.monitor_id.get(), row.block_number, row.transaction_hash)
+                }
+                crate::DecodedResult::Event(row) => {
+                    (row.monitor_id.get(), row.block_number, row.transaction_hash)
+                }
+                crate::DecodedResult::Call(_) => unreachable!(),
+            })
+            .collect();
+        results.sort_unstable();
+        results
+    };
+    assert_eq!(results(&storage), results(&clean));
+}
+
+#[tokio::test]
+async fn detects_a_conflicting_interior_log_hash_even_with_a_missing_receipt() {
+    let source = MixedReceiptSource { missing: AtomicBool::new(true), conflicting_log: true };
+    let storage = mixed_monitors();
+    let error = run_mixed(&source, &storage).await.unwrap_err();
+    let mismatch = error.downcast_ref::<crate::CheckpointMismatch>().unwrap();
+    assert_eq!(mismatch.number, 11);
+    assert_eq!(mismatch.expected, MixedReceiptSource::hash(11));
+    assert_eq!(mismatch.observed, B256::ZERO);
+    let monitors = storage.load_monitors(Chain::new(1)).await.unwrap();
+    assert!(monitors.iter().all(|monitor| monitor.cursor == Cursor(Some(10))));
 }
 
 #[tokio::test]
@@ -977,7 +1242,10 @@ async fn fetches_contiguous_event_blocks_with_one_ranged_log_query() {
         monitors: vec![make_monitor(7), make_monitor(8)],
         commits: Mutex::new(Vec::new()),
     };
-    let source = RecordingLogSource::default();
+    let source = RecordingLogSource {
+        logs: vec![crate::SourceLog { block_hash: B256::ZERO, ..MixedReceiptSource::log(11) }],
+        ..Default::default()
+    };
     let config = WorkerConfig {
         max_commit_rows: 1000,
         prepared_bytes: 64 << 20,
@@ -1006,11 +1274,12 @@ async fn fetches_contiguous_event_blocks_with_one_ranged_log_query() {
         .unwrap(),
     );
 
-    assert_eq!(poll.decoded, 0);
+    assert_eq!(poll.decoded, 2);
     let commits = storage.commits.lock().unwrap();
     assert_eq!(commits.len(), 1);
     assert_eq!((commits[0].from_block, commits[0].boundary.number), (10, 12));
     assert_eq!(*source.ranges.lock().unwrap(), [BlockRange::new(10, 12).unwrap()]);
+    assert_eq!(source.headers.load(Ordering::SeqCst), 1);
     assert_eq!(
         *source.targets.lock().unwrap(),
         [vec![crate::ports::LogTarget::new(address, topic0)]]

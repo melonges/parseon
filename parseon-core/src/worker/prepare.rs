@@ -1,11 +1,20 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+
+use anyhow::Context;
 
 use super::PollContext;
 use super::indexer::{self, MonitorIndex};
 use super::scheduler::BlockPlan;
 use crate::ports::{InFlightGuard, LogQuery};
-use crate::{BlockNumber, BlockRef, Chain, DecodedResult, Selector, SourceLog};
+use crate::{BlockNumber, BlockRef, Chain, DecodedResult, Selector, SourceLog, Target};
+
+#[derive(Debug, thiserror::Error)]
+#[error("receipts unavailable at block {}", boundary.number)]
+pub(super) struct ReceiptHold {
+    pub(super) boundary: BlockRef,
+    pub(super) monitors: Vec<usize>,
+}
 
 pub(super) struct PreparedCalls {
     pub(super) boundary: BlockRef,
@@ -56,14 +65,53 @@ pub(super) async fn prepare_calls(
     let hashes = candidates.iter().map(|index| block.transactions[*index].hash).collect::<Vec<_>>();
     let planned = || plan.monitor_indices.iter().map(|&i| monitor_index.monitors()[i].as_ref());
     let mut results = Vec::new();
-    let outcomes = if planned().any(|m| matches!(*m.target, crate::Target::AddressActivity(_))) {
-        let receipts = crate::activity::receipts(source, &block, reference).await?;
+    let outcomes = if planned().any(|m| matches!(*m.target, Target::AddressActivity(_))) {
+        let receipts =
+            crate::activity::receipts(source, &block, reference).await.map_err(|error| {
+                error.context(ReceiptHold {
+                    boundary: reference,
+                    monitors: plan
+                        .monitor_indices
+                        .iter()
+                        .copied()
+                        .filter(|&i| {
+                            matches!(
+                                *monitor_index.monitors()[i].target,
+                                Target::AddressActivity(_)
+                            )
+                        })
+                        .collect(),
+                })
+            })?;
         results = crate::activity::decode(&block, &receipts, planned(), &mut budget)?;
         candidates.iter().map(|&i| receipts[i].outcome.clone()).collect()
     } else if hashes.is_empty() {
         Vec::new()
     } else {
-        source.fetch_execution_outcomes(reference, block.transaction_count, &hashes).await?
+        source
+            .fetch_execution_outcomes(reference, block.transaction_count, &hashes)
+            .await
+            .with_context(|| {
+                let targets: BTreeSet<_> = candidates
+                    .iter()
+                    .filter_map(|&i| {
+                        let tx = &block.transactions[i];
+                        Some((tx.to?, Selector::try_from(tx.input.get(..4)?).ok()?))
+                    })
+                    .collect();
+                ReceiptHold {
+                    boundary: reference,
+                    monitors: plan
+                        .monitor_indices
+                        .iter()
+                        .copied()
+                        .filter(|&i| {
+                            matches!(monitor_index.monitors()[i].target.as_ref(), Target::Call(target)
+                                if targets.contains(&(target.address, target.selector)))
+                        })
+                        .collect(),
+                }
+            })?
     };
     let (calls, exceptions, rejections) = indexer::decode_calls(
         &mut budget,

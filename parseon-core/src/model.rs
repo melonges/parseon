@@ -147,6 +147,7 @@ pub struct SourceBlock {
     pub hash: B256,
     pub parent_hash: B256,
     pub number: BlockNumber,
+    pub timestamp: u64,
     pub transactions: Vec<BlockTransaction>,
 }
 

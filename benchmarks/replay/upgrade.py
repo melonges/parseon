@@ -171,6 +171,9 @@ def run(old, new, adapter):
         fault = http(chain)["last_conflict"]
         assert fault["number"] == corpus.head and fault["expected"] == identity("block", corpus.head)
         assert fault["observed"] == identity("fork", corpus.head)
+        suspended_metric = f'parseon_chain_suspended{{chain_id="{CHAIN_ID}"}}'
+        until(lambda: f"{suspended_metric} 1" in http(restored + "/metrics"), 10,
+              "finalized conflict alert")
         try:
             patch(chain, {"enabled": True})
         except HTTPError as error:
@@ -184,6 +187,8 @@ def run(old, new, adapter):
         corpus.fork_height = None
         healthy = patch(chain, {"enabled": True})
         assert healthy["enabled"] and healthy["last_conflict"] == fault
+        until(lambda: f"{suspended_metric} 0" in http(restored + "/metrics"), 10,
+              "finalized conflict alert clears after recovery")
         return dict(storage=adapter, old_binary_sha256=binary_digest(old), binary_sha256=binary_digest(new), revisions=revisions, checked_conflict_at=fault["number"], divergent_promotion_refused=True)
 
 

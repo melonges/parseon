@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -18,6 +19,8 @@ pub(crate) struct Config {
     pub indexing: IndexingConfig,
     #[command(flatten)]
     pub rpc: RpcConfig,
+    #[command(flatten)]
+    pub etherscan: EtherscanArgs,
     #[cfg(feature = "webhook-sink")]
     #[command(flatten)]
     pub webhook: WebhookConfig,
@@ -231,6 +234,100 @@ pub(crate) struct RpcConfig {
     pub batch_size: NonZeroUsize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum EtherscanTarget {
+    Call,
+    Address,
+    Event,
+}
+
+#[derive(Clone, Args)]
+pub(crate) struct EtherscanArgs {
+    #[arg(
+        long = "etherscan-api-key",
+        env = "ETHERSCAN_API_KEY",
+        hide_env_values = true,
+        help = "Enable historical backfills with this Etherscan V2 API key"
+    )]
+    api_key: Option<String>,
+    #[arg(
+        long = "etherscan-chains",
+        env = "ETHERSCAN_CHAINS",
+        value_delimiter = ',',
+        default_value = "1",
+        help = "Comma-separated chain IDs covered by the Etherscan plan"
+    )]
+    chains: Vec<u64>,
+    #[arg(
+        long = "etherscan-targets",
+        env = "ETHERSCAN_TARGETS",
+        value_delimiter = ',',
+        value_enum,
+        default_value = "call,address",
+        help = "Comma-separated monitor targets eligible for Etherscan backfills"
+    )]
+    targets: Vec<EtherscanTarget>,
+    #[arg(
+        long = "etherscan-url",
+        env = "ETHERSCAN_URL",
+        default_value = "https://api.etherscan.io/v2/api",
+        help = "Etherscan V2 endpoint or loopback replay server"
+    )]
+    endpoint: Url,
+    #[arg(
+        long = "etherscan-requests-per-second",
+        env = "ETHERSCAN_REQUESTS_PER_SECOND",
+        default_value = "3",
+        help = "Etherscan requests per second shared across chains"
+    )]
+    requests_per_second: u32,
+    #[arg(
+        long = "etherscan-requests-per-day",
+        env = "ETHERSCAN_REQUESTS_PER_DAY",
+        default_value = "100000",
+        help = "Daily Etherscan request budget shared across chains"
+    )]
+    requests_per_day: u32,
+    #[arg(
+        long = "etherscan-quota-file",
+        env = "ETHERSCAN_QUOTA_FILE",
+        help = "Optional shared file for tracking daily Etherscan usage across restarts and replicas"
+    )]
+    quota_file: Option<PathBuf>,
+    #[arg(
+        long = "etherscan-page-size",
+        env = "ETHERSCAN_PAGE_SIZE",
+        default_value = "1000",
+        help = "Maximum rows requested per Etherscan page"
+    )]
+    page_size: usize,
+}
+
+impl EtherscanArgs {
+    pub(crate) fn build(self) -> anyhow::Result<Option<parseon_rpc::EtherscanConfig>> {
+        let Some(key) = self.api_key else {
+            return Ok(None);
+        };
+        let mut client = parseon_rpc::Etherscan::new(
+            self.endpoint,
+            key,
+            self.chains,
+            self.requests_per_second,
+            self.requests_per_day,
+            self.page_size,
+        )?;
+        if let Some(path) = self.quota_file {
+            client = client.with_quota_file(path);
+        }
+        Ok(Some(parseon_rpc::EtherscanConfig {
+            client: std::sync::Arc::new(client),
+            events: self.targets.contains(&EtherscanTarget::Event),
+            calls: self.targets.contains(&EtherscanTarget::Call),
+            activity: self.targets.contains(&EtherscanTarget::Address),
+        }))
+    }
+}
+
 fn parse_poll_interval(value: &str) -> Result<Duration, String> {
     let milliseconds =
         value.parse::<u64>().map_err(|error| format!("invalid poll interval: {error}"))?;
@@ -263,8 +360,8 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, parse_poll_interval};
-    use clap::Parser;
+    use super::{Config, EtherscanArgs, parse_poll_interval};
+    use clap::{CommandFactory, FromArgMatches, Parser};
     use std::time::Duration;
 
     #[cfg(feature = "webhook-sink")]
@@ -294,6 +391,58 @@ mod tests {
         assert_eq!(
             Config::try_parse_from(args).unwrap().storage.storage_url.as_str(),
             "postgres://localhost/parseon"
+        );
+    }
+
+    fn etherscan(options: &[&'static str]) -> Result<EtherscanArgs, clap::Error> {
+        let mut args =
+            with_webhook(vec!["parseon", "--storage-url", "postgres://localhost/parseon"]);
+        args.extend_from_slice(options);
+        let matches = Config::command().mut_args(|arg| arg.env(None)).try_get_matches_from(args)?;
+        Ok(Config::from_arg_matches(&matches)?.etherscan)
+    }
+
+    #[test]
+    fn etherscan_is_opt_in_with_shared_defaults() {
+        assert!(Config::command().get_arguments().any(|arg| {
+            arg.get_env() == Some(std::ffi::OsStr::new("ETHERSCAN_API_KEY"))
+                && arg.is_hide_env_values_set()
+        }));
+        assert!(etherscan(&[]).unwrap().build().unwrap().is_none());
+        let args = etherscan(&["--etherscan-api-key", "test-key"]).unwrap();
+        assert_eq!(args.endpoint.as_str(), "https://api.etherscan.io/v2/api");
+        assert_eq!(args.chains, [1]);
+        assert_eq!(
+            (args.requests_per_second, args.requests_per_day, args.page_size),
+            (3, 100_000, 1000)
+        );
+        let settings = args.build().unwrap().unwrap();
+        assert!(settings.calls && settings.activity && !settings.events);
+    }
+
+    #[test]
+    fn etherscan_restricts_targets_and_validates_the_client_before_startup() {
+        let args = etherscan(&[
+            "--etherscan-api-key",
+            "test-key",
+            "--etherscan-targets",
+            "event",
+            "--etherscan-chains",
+            "1,8453",
+            "--etherscan-quota-file",
+            "quota",
+        ])
+        .unwrap();
+        assert_eq!(args.chains, [1, 8453]);
+        assert_eq!(args.quota_file.as_deref(), Some(std::path::Path::new("quota")));
+        let settings = args.build().unwrap().unwrap();
+        assert!(settings.events && !settings.calls && !settings.activity);
+        assert!(etherscan(&["--etherscan-targets", "call,unknown"]).is_err());
+        assert!(
+            etherscan(&["--etherscan-api-key", "test-key", "--etherscan-page-size", "0"])
+                .unwrap()
+                .build()
+                .is_err()
         );
     }
 

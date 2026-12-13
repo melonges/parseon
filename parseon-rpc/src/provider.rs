@@ -1,3 +1,7 @@
+mod backfill;
+
+pub use backfill::EtherscanConfig;
+
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -20,6 +24,7 @@ use tokio::sync::{OwnedRwLockReadGuard, RwLock, Semaphore, SemaphorePermit};
 use crate::adaptive::{LogWidth, ReceiptCosts, ReceiptWork, Receipts};
 use crate::fetch;
 use crate::transport::RotatingHttp;
+use parseon_core::activity::SourceReceipt;
 use parseon_core::ports::{
     BlockRange, BlockSource, BlockSourceFactory, BlockSourceRequestError, InFlightGuard, LogQuery,
     LogTarget, NoopTelemetry, Telemetry,
@@ -36,6 +41,7 @@ const CAPABILITY_UNSUPPORTED: u8 = 2;
 
 #[derive(Debug, Clone)]
 pub struct RpcConfig {
+    pub etherscan: Option<EtherscanConfig>,
     pub credit_count_header: Option<alloy::transports::http::reqwest::header::HeaderName>,
     pub sqd_archive: bool,
     pub sqd_overlap: NonZeroU64,
@@ -46,6 +52,7 @@ pub struct RpcConfig {
 impl Default for RpcConfig {
     fn default() -> Self {
         Self {
+            etherscan: None,
             credit_count_header: None,
             sqd_archive: false,
             sqd_overlap: NonZeroU64::new(4).expect("4 is non-zero"),
@@ -56,6 +63,7 @@ impl Default for RpcConfig {
 }
 
 pub struct JsonRpcBlockSource {
+    etherscan: Option<EtherscanConfig>,
     receipt_costs: parking_lot::Mutex<ReceiptCosts>,
     log_widths: [parking_lot::Mutex<LogWidth>; 64],
     archive: Option<Arc<dyn parseon_core::ports::source::HistoricalLogSource>>,
@@ -100,7 +108,11 @@ impl BlockSourceFactory for JsonRpcBlockSourceFactory {
         start: BlockNumber,
         head: BlockNumber,
     ) -> &'static str {
-        if self.config.sqd_archive
+        if self.config.etherscan.as_ref().is_some_and(|config| config.supports(chain, target))
+            && head.saturating_sub(start) >= crate::archive::LIVE_DEPTH
+        {
+            backfill::ETHERSCAN
+        } else if self.config.sqd_archive
             && crate::archive::dataset(chain).is_some()
             && matches!(target, parseon_core::Target::Event(_))
             && head.saturating_sub(start) >= crate::archive::LIVE_DEPTH
@@ -148,6 +160,7 @@ impl JsonRpcBlockSource {
     ) -> Self {
         let request_concurrency = config.request_concurrency.get();
         Self {
+            etherscan: config.etherscan.clone(),
             generation: Arc::new(RwLock::new(0)),
             provider,
             transport,
@@ -202,17 +215,18 @@ impl JsonRpcBlockSource {
         result
     }
 
-    async fn single_receipts(
+    async fn single_receipts<T>(
         &self,
         block: BlockRef,
         transaction_hashes: &[TxHash],
-    ) -> anyhow::Result<Vec<ExecutionOutcome>> {
+        decode: fetch::ReceiptDecoder<T>,
+    ) -> anyhow::Result<Vec<T>> {
         let mut receipts =
             stream::iter(transaction_hashes.iter().copied().map(|transaction_hash| {
                 self.observed(
                     "receipts",
                     "single",
-                    fetch::fetch_receipt(&self.provider, transaction_hash, block),
+                    fetch::fetch_receipt(&self.provider, transaction_hash, block, decode),
                 )
             }))
             .buffered(self.request_concurrency);
@@ -223,11 +237,12 @@ impl JsonRpcBlockSource {
         Ok(out)
     }
 
-    async fn batched_receipts(
+    async fn batched_receipts<T>(
         &self,
         block: BlockRef,
         transaction_hashes: &[TxHash],
-    ) -> anyhow::Result<Vec<ExecutionOutcome>> {
+        decode: fetch::ReceiptDecoder<T>,
+    ) -> anyhow::Result<Vec<T>> {
         let starts = (0..transaction_hashes.len()).step_by(self.batch_size);
         let mut batches = stream::iter(starts.map(|start| {
             let end = start.saturating_add(self.batch_size).min(transaction_hashes.len());
@@ -235,7 +250,7 @@ impl JsonRpcBlockSource {
             self.observed(
                 "receipts",
                 "batch",
-                fetch::fetch_receipt_batch(&self.provider, block, chunk),
+                fetch::fetch_receipt_batch(&self.provider, block, chunk, decode),
             )
         }))
         .buffered(self.request_concurrency);
@@ -244,6 +259,34 @@ impl JsonRpcBlockSource {
             out.extend(batch?);
         }
         Ok(out)
+    }
+
+    async fn try_batched_receipts<T>(
+        &self,
+        block: BlockRef,
+        transaction_hashes: &[TxHash],
+        decode: fetch::ReceiptDecoder<T>,
+    ) -> anyhow::Result<Option<Vec<T>>> {
+        if transaction_hashes.len() <= 1
+            || self.batch_capability.load(Ordering::Relaxed) == CAPABILITY_UNSUPPORTED
+        {
+            return Ok(None);
+        }
+        match self.batched_receipts(block, transaction_hashes, decode).await {
+            Ok(receipts) => {
+                self.batch_capability.store(CAPABILITY_SUPPORTED, Ordering::Relaxed);
+                Ok(Some(receipts))
+            }
+            Err(error) if unsupported_batch(&error) => {
+                self.batch_capability.store(CAPABILITY_UNSUPPORTED, Ordering::Relaxed);
+                tracing::debug!(
+                    chain_id = ?self.chain_id.get(),
+                    "RPC batching unavailable; falling back"
+                );
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn optimized_receipts(
@@ -260,7 +303,7 @@ impl JsonRpcBlockSource {
             "more receipt candidates than transactions in block"
         );
         if transaction_hashes.len() == 1 {
-            return self.single_receipts(block, transaction_hashes).await;
+            return self.single_receipts(block, transaction_hashes, fetch::receipt_outcome).await;
         }
 
         let can_batch = self.batch_capability.load(Ordering::Relaxed) != CAPABILITY_UNSUPPORTED;
@@ -306,26 +349,16 @@ impl JsonRpcBlockSource {
             }
         }
 
-        if can_batch {
-            let started = Instant::now();
-            match self.batched_receipts(block, transaction_hashes).await {
-                Ok(receipts) => {
-                    self.receipt_costs.lock().observe(Receipts::Targeted, &work, started.elapsed());
-                    self.batch_capability.store(CAPABILITY_SUPPORTED, Ordering::Relaxed);
-                    return Ok(receipts);
-                }
-                Err(error) if unsupported_batch(&error) => {
-                    self.batch_capability.store(CAPABILITY_UNSUPPORTED, Ordering::Relaxed);
-                    tracing::debug!(
-                        chain_id = ?self.chain_id.get(),
-                        "RPC batching unavailable; falling back"
-                    );
-                }
-                Err(error) => return Err(error),
-            }
+        let started = Instant::now();
+        if let Some(receipts) =
+            self.try_batched_receipts(block, transaction_hashes, fetch::receipt_outcome).await?
+        {
+            self.receipt_costs.lock().observe(Receipts::Targeted, &work, started.elapsed());
+            return Ok(receipts);
         }
         let started = Instant::now();
-        let outcomes = self.single_receipts(block, transaction_hashes).await?;
+        let outcomes =
+            self.single_receipts(block, transaction_hashes, fetch::receipt_outcome).await?;
         let work =
             ReceiptWork::new(transaction_count, transaction_hashes.len(), self.batch_size, false);
         self.receipt_costs.lock().observe(Receipts::Targeted, &work, started.elapsed());
@@ -583,6 +616,9 @@ impl BlockSource for JsonRpcBlockSource {
         start: u64,
         head: u64,
     ) -> Option<&'static str> {
+        if self.etherscan.as_ref().is_some_and(|config| config.supports(chain, target)) {
+            return None;
+        }
         if matches!(target, parseon_core::Target::Event(_))
             && head.saturating_sub(start) >= crate::archive::LIVE_DEPTH
         {
@@ -701,11 +737,23 @@ impl BlockSource for JsonRpcBlockSource {
         .map_err(source_request_error)
     }
 
+    async fn historical_transaction_blocks(
+        &self,
+        chain: Chain,
+        range: BlockRange,
+        targets: &[&parseon_core::Target],
+    ) -> anyhow::Result<Option<std::collections::BTreeSet<BlockNumber>>> {
+        self.transaction_backfill(chain, range, targets).await
+    }
+
     async fn fetch_complete_receipts(
         &self,
         reference: BlockRef,
         block: &SourceBlock,
-    ) -> anyhow::Result<Vec<parseon_core::activity::SourceReceipt>> {
+    ) -> anyhow::Result<Vec<SourceReceipt>> {
+        if block.transaction_count == 0 {
+            return Ok(Vec::new());
+        }
         if self.block_receipts_capability.load(Ordering::Relaxed) != CAPABILITY_UNSUPPORTED {
             let response = self
                 .observed("receipts", "block_receipts", async {
@@ -728,26 +776,16 @@ impl BlockSource for JsonRpcBlockSource {
             }
         }
         let hashes: Vec<_> = block.transactions.iter().map(|tx| tx.hash).collect();
-        let mut pending = stream::iter(hashes.into_iter().map(|hash| {
-            self.observed("receipts", "single", async move {
-                let receipt = self
-                    .provider
-                    .get_transaction_receipt(hash)
-                    .await?
-                    .with_context(|| format!("receipt for {hash} not found"))?;
-                anyhow::ensure!(
-                    receipt.transaction_hash() == hash,
-                    "receipt response hash mismatch"
-                );
-                fetch::activity_receipt(&receipt, reference)
-            })
-        }))
-        .buffered(self.request_concurrency);
-        let mut receipts = Vec::with_capacity(block.transactions.len());
-        while let Some(receipt) = pending.next().await {
-            receipts.push(receipt.map_err(source_request_error)?);
+        if let Some(receipts) = self
+            .try_batched_receipts(reference, &hashes, fetch::activity_receipt)
+            .await
+            .map_err(source_request_error)?
+        {
+            return Ok(receipts);
         }
-        Ok(receipts)
+        self.single_receipts(reference, &hashes, fetch::activity_receipt)
+            .await
+            .map_err(source_request_error)
     }
 
     async fn fetch_execution_outcomes(
@@ -765,29 +803,55 @@ impl BlockSource for JsonRpcBlockSource {
         if query.is_empty() {
             return Ok(Vec::new());
         }
-        if query.block().is_none()
-            && let (Some(archive), Some(chain_id)) = (&self.archive, self.chain_id.get())
-        {
-            let chain = Chain::new(*chain_id);
-            if archive.dataset(chain).is_some()
-                && self.observed_head.load(Ordering::Relaxed).saturating_sub(query.range().end())
-                    >= crate::archive::LIVE_DEPTH
+        let range = query.range();
+        let Some(&id) = self.chain_id.get().filter(|_| self.is_historical(range)) else {
+            return self.rpc_logs(query, None).await;
+        };
+        let chain = Chain::new(id);
+        if query.block().is_none() {
+            if let Some(config) = self
+                .etherscan
+                .as_ref()
+                .filter(|config| config.events && config.client.supports(chain))
+            {
+                let result = self
+                    .explorer_range(
+                        chain,
+                        range,
+                        "event",
+                        self.explorer_logs(&config.client, chain, &query),
+                    )
+                    .await?;
+                return match result {
+                    Some(logs) => Ok(logs),
+                    None => self.rpc_logs(query, None).await,
+                };
+            }
+            if let Some(archive) =
+                self.archive.as_ref().filter(|archive| archive.dataset(chain).is_some())
             {
                 match self.archive_logs(archive.as_ref(), chain, &query).await {
-                    Ok(logs) => return Ok(logs),
+                    Ok(logs) => {
+                        self.report_range(chain, range, "event", "sqd-finalized-events+rpc");
+                        return Ok(logs);
+                    }
                     Err(error) if error.is::<parseon_core::CheckpointMismatch>() => {
                         return Err(error);
                     }
-                    Err(_) => {}
+                    Err(_) => {
+                        tracing::warn!(
+                            chain_id = id,
+                            from = range.start(),
+                            to = range.end(),
+                            "SQD coverage or parity check failed; retrying range on RPC"
+                        );
+                        self.report_range(chain, range, "event", "json-rpc-fallback");
+                        return self.rpc_logs(query, None).await;
+                    }
                 }
-                tracing::warn!(
-                    chain_id,
-                    from = query.range().start(),
-                    to = query.range().end(),
-                    "SQD coverage or parity check failed; retrying range on RPC"
-                );
             }
         }
+        self.report_range(chain, range, "event", "json-rpc");
         self.rpc_logs(query, None).await
     }
 
@@ -898,7 +962,7 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use alloy::network::AnyNetwork;
-    use alloy::primitives::{Address, B256};
+    use alloy::primitives::{Address, B256, Bytes, U256};
     use alloy::providers::RootProvider;
     use alloy::rpc::client::RpcClient;
     use alloy::transports::mock::Asserter;
@@ -1017,6 +1081,64 @@ mod tests {
         block.header.hash = B256::with_last_byte(hash);
         block.header.parent_hash = B256::with_last_byte(number - 1);
         block
+    }
+
+    #[tokio::test]
+    async fn rejects_forked_or_misplaced_historical_candidates() {
+        let asserter = Asserter::new();
+        let source = source(asserter.clone());
+        let mut block = header(10, 10);
+        let hash = B256::repeat_byte(1);
+        block.transactions = alloy::network::primitives::BlockTransactions::Hashes(vec![hash]);
+        let expected = Some(block.header.hash);
+        for (block_hash, index, valid) in [
+            (expected, Some(0), true),
+            (None, None, true),
+            (expected, Some(1), false),
+            (Some(B256::ZERO), Some(0), false),
+        ] {
+            asserter.push_success(&block);
+            let row = crate::etherscan::Candidate { number: 10, hash, index, block_hash };
+            assert_eq!(source.verify_candidates(10, vec![row]).await.is_ok(), valid);
+        }
+    }
+
+    #[test]
+    fn historical_plans_only_use_eligible_explorer_chains_and_targets() {
+        use parseon_core::ports::BlockSourceFactory;
+        use parseon_core::{Chain, Target};
+        let client = crate::Etherscan::new(
+            "https://api.etherscan.io/v2/api".parse().unwrap(),
+            "fixture".into(),
+            vec![1],
+            3,
+            100,
+            1000,
+        )
+        .unwrap();
+        let factory = super::JsonRpcBlockSourceFactory::new(
+            RpcConfig {
+                etherscan: Some(crate::EtherscanConfig {
+                    client: Arc::new(client),
+                    events: false,
+                    calls: false,
+                    activity: true,
+                }),
+                ..RpcConfig::default()
+            },
+            Arc::new(NoopTelemetry),
+        );
+        let account = Target::AddressActivity(Address::ZERO);
+        let event = Target::Event(parseon_core::EventTarget {
+            address: Address::ZERO,
+            topic0: B256::ZERO,
+            params: Vec::new(),
+        });
+        let plan = |id, target, head| factory.historical_source(Chain::new(id), target, 1, head);
+        assert_eq!(plan(1, &account, 1_000), "etherscan-v2+rpc");
+        assert_eq!(plan(1, &account, 128), "json-rpc");
+        assert_eq!(plan(8453, &account, 1_000), "json-rpc");
+        assert_eq!(plan(1, &event, 1_000), "json-rpc");
     }
 
     #[tokio::test]
@@ -1368,12 +1490,85 @@ mod tests {
         }
         let source = source_with_batch_size(asserter, 2);
 
-        let outcomes = source.batched_receipts(block_ref(), &hashes).await.unwrap();
+        let outcomes =
+            source.batched_receipts(block_ref(), &hashes, fetch::receipt_outcome).await.unwrap();
 
         assert_eq!(
             outcomes.iter().map(|outcome| outcome.transaction_hash).collect::<Vec<_>>(),
             hashes
         );
+    }
+
+    fn activity_block(hashes: &[B256]) -> parseon_core::SourceBlock {
+        let block = block_ref();
+        parseon_core::SourceBlock {
+            timestamp: 0,
+            transaction_count: hashes.len(),
+            hash: block.hash,
+            parent_hash: block.parent_hash,
+            number: block.number,
+            transactions: hashes
+                .iter()
+                .enumerate()
+                .map(|(index, &hash)| parseon_core::BlockTransaction {
+                    transaction_index: u64::try_from(index).unwrap(),
+                    hash,
+                    from: Address::ZERO,
+                    to: Some(Address::repeat_byte(1)),
+                    value: U256::ZERO,
+                    input: Bytes::new(),
+                })
+                .collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_block_receipts_use_bounded_batches_for_address_activity() {
+        let asserter = Asserter::new();
+        let hashes = [B256::repeat_byte(10), B256::repeat_byte(2), B256::repeat_byte(3)];
+        asserter.push_success(&vec![receipt(hashes[0], true)]);
+        for (index, &hash) in hashes.iter().enumerate() {
+            let mut row = serde_json::to_value(receipt(hash, index == 0)).unwrap();
+            row["transactionIndex"] = serde_json::json!(format!("0x{index:x}"));
+            if index == 0 {
+                row["logs"] = serde_json::json!([rpc_log(10, 0)]);
+            }
+            asserter.push_success(&row);
+        }
+        let source = source_with_batch_size(asserter.clone(), 2);
+
+        let receipts =
+            source.fetch_complete_receipts(block_ref(), &activity_block(&hashes)).await.unwrap();
+
+        assert_eq!(
+            receipts.iter().map(|receipt| receipt.outcome.transaction_hash).collect::<Vec<_>>(),
+            hashes
+        );
+        assert_eq!(receipts[0].logs.len(), 1);
+        assert!(receipts[0].outcome.succeeded);
+        assert!(!receipts[1].outcome.succeeded);
+        assert_eq!(source.batch_capability.load(Ordering::Relaxed), CAPABILITY_SUPPORTED);
+        assert!(asserter.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn missing_activity_receipt_does_not_fan_out_to_single_retries() {
+        let asserter = Asserter::new();
+        let hashes = [B256::repeat_byte(1), B256::repeat_byte(2)];
+        asserter.push_failure(ErrorPayload::method_not_found());
+        asserter.push_success(&receipt(hashes[0], true));
+        asserter.push_success(&Option::<AnyTransactionReceipt>::None);
+        asserter.push_success(&receipt(hashes[0], true));
+        let source = source_with_batch_size(asserter.clone(), 2);
+
+        let error = source
+            .fetch_complete_receipts(block_ref(), &activity_block(&hashes))
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("not found"));
+        assert_eq!(source.batch_capability.load(Ordering::Relaxed), CAPABILITY_UNKNOWN);
+        assert_eq!(asserter.read_q().len(), 1);
     }
 
     #[tokio::test]

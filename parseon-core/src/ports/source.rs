@@ -80,6 +80,14 @@ pub trait BlockSource: Send + Sync {
     async fn chain_id(&self) -> anyhow::Result<u64>;
     async fn finalized_head(&self) -> anyhow::Result<BlockNumber>;
     async fn fetch_block(&self, block_number: BlockNumber) -> anyhow::Result<SourceBlock>;
+    async fn historical_transaction_blocks(
+        &self,
+        _chain: Chain,
+        _range: BlockRange,
+        _targets: &[&crate::Target],
+    ) -> anyhow::Result<Option<std::collections::BTreeSet<BlockNumber>>> {
+        Ok(None)
+    }
     async fn fetch_complete_receipts(
         &self,
         _reference: BlockRef,

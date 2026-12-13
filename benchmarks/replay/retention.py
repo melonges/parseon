@@ -9,7 +9,7 @@ from pathlib import Path
 import threading
 
 from corpus import CHAIN_ID, SIGNATURE, Corpus, identity
-from failover import monitor, process
+from failover import enable, monitor, process
 from run import database, http, replay_server, until
 
 
@@ -58,16 +58,36 @@ def measure(binary, adapter, timeout=30):
         failed, = http(api + "/deliveries/dead")
         assert failed["sequence"] == 1 and failed["http_status"] == 422 and len(rejected) == 1
 
+        enable(held_route, False)
+        revision = http(held_route + "/rebuild", {})["id"]
+        until(lambda: http(f"{api}/monitors/{revision}")["completed"], timeout, "rebuild under byte cap")
+        publication = f"{held_route}/revisions/{revision}/publish"
+        try:
+            http(publication, {})
+        except RuntimeError as error:
+            assert "409" in str(error) and "retention" in str(error)
+        else:
+            raise AssertionError("revision switched without capacity for its notification")
+        assert http(held_route + "/results")["revision_id"] == stalled
+        assert http(api + "/deliveries")["pending_deliveries"] == held
+
         recover.set()
         http(f"{api}/deliveries/{failed['subscription']}/1/redrive", {})
+        until(lambda: http(api + "/deliveries")["pending_deliveries"] == 0,
+              timeout, "draining the old revision before retrying publication")
+        assert http(publication, {})["published"]
+        enable(held_route, True)
         until(lambda: http(held_route)["completed"] and http(api + "/deliveries")["pending_deliveries"] == 0,
               timeout, "stalled subscription draining under byte cap")
         assert accepted[stalled][0] == rejected[0]
+        change = accepted[stalled][held]
+        assert change["operation"] == "revision_changed" and change["block_number"] == held
+        assert change["previous_revision_id"] == stalled and change["revision_id"] == revision
         for monitor_id in (stalled, healthy):
             jobs = accepted[monitor_id]
-            assert [job["sequence"] for job in jobs] == list(range(1, head + 1))
-            assert [job["block_number"] for job in jobs] == list(range(1, head + 1))
-            assert len({job["delivery_id"] for job in jobs}) == head
+            assert [job["sequence"] for job in jobs] == list(range(1, len(jobs) + 1))
+            assert [job["block_number"] for job in jobs if job["operation"] == "apply"] == list(range(1, head + 1))
+            assert len({job["delivery_id"] for job in jobs}) == len(jobs)
         assert http(oversized_route)["cursor"] is None
         assert http(oversized_route + "/coverage") == []
         assert http(oversized_route + "/results")["results"] == []

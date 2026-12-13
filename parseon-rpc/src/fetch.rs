@@ -7,9 +7,12 @@ use alloy_rpc_types_any::AnyTransactionReceipt;
 use anyhow::Context;
 
 use alloy::rpc::types::Filter;
+use parseon_core::activity::SourceReceipt;
 use parseon_core::{BlockRef, BlockTransaction, ExecutionOutcome, SourceBlock, SourceLog, TxHash};
 
 use crate::provider::HttpProvider;
+
+pub(crate) type ReceiptDecoder<T> = fn(&AnyTransactionReceipt, BlockRef) -> anyhow::Result<T>;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum BlockReceiptsResponseError {
@@ -37,6 +40,7 @@ pub(crate) async fn fetch_block(
     );
     let hash = block.header().hash;
     let parent_hash = block.header().parent_hash;
+    let timestamp = block.header().timestamp;
     let transactions = block
         .try_into_transactions()
         .map_err(|_| anyhow::anyhow!("block {block_number} did not contain full transactions"))?;
@@ -67,6 +71,7 @@ pub(crate) async fn fetch_block(
         hash,
         parent_hash,
         number: block_number,
+        timestamp,
         transactions: out,
     })
 }
@@ -153,37 +158,45 @@ pub(crate) async fn logs_from_receipts(
 pub(crate) fn activity_receipt(
     receipt: &AnyTransactionReceipt,
     block: BlockRef,
-) -> anyhow::Result<parseon_core::activity::SourceReceipt> {
+) -> anyhow::Result<SourceReceipt> {
     anyhow::ensure!(
         receipt.0.inner.inner.status_or_post_state().is_eip658(),
         "receipt lacks an execution status"
     );
-    Ok(parseon_core::activity::SourceReceipt {
-        outcome: receipt_outcome(receipt.transaction_hash(), Some(receipt), block)?,
+    Ok(SourceReceipt {
+        outcome: receipt_outcome(receipt, block)?,
         contract_address: receipt.contract_address(),
         logs: receipt.logs().iter().cloned().map(normalize_log).collect::<anyhow::Result<_>>()?,
     })
 }
 
-pub(crate) async fn fetch_receipt(
+pub(crate) async fn fetch_receipt<T>(
     provider: &HttpProvider,
     transaction_hash: TxHash,
     block: BlockRef,
-) -> anyhow::Result<ExecutionOutcome> {
+    decode: ReceiptDecoder<T>,
+) -> anyhow::Result<T> {
     let receipt = provider.get_transaction_receipt(transaction_hash).await?;
-    receipt_outcome(transaction_hash, receipt.as_ref(), block)
+    decode(receipt_for_hash(transaction_hash, receipt.as_ref())?, block)
 }
 
-fn receipt_outcome(
+fn receipt_for_hash(
     transaction_hash: TxHash,
     receipt: Option<&AnyTransactionReceipt>,
-    block: BlockRef,
-) -> anyhow::Result<ExecutionOutcome> {
+) -> anyhow::Result<&AnyTransactionReceipt> {
     let receipt = receipt.with_context(|| format!("receipt for {transaction_hash} not found"))?;
     anyhow::ensure!(
         receipt.transaction_hash() == transaction_hash,
         "receipt response hash does not match request {transaction_hash}"
     );
+    Ok(receipt)
+}
+
+pub(crate) fn receipt_outcome(
+    receipt: &AnyTransactionReceipt,
+    block: BlockRef,
+) -> anyhow::Result<ExecutionOutcome> {
+    let transaction_hash = receipt.transaction_hash();
     anyhow::ensure!(
         receipt.block_number() == Some(block.number) && receipt.block_hash() == Some(block.hash),
         "receipt for {transaction_hash} does not belong to expected block {} ({})",
@@ -199,11 +212,12 @@ fn receipt_outcome(
     })
 }
 
-pub(crate) async fn fetch_receipt_batch(
+pub(crate) async fn fetch_receipt_batch<T>(
     provider: &HttpProvider,
     block: BlockRef,
     transaction_hashes: &[TxHash],
-) -> anyhow::Result<Vec<ExecutionOutcome>> {
+    decode: ReceiptDecoder<T>,
+) -> anyhow::Result<Vec<T>> {
     let mut batch = alloy::rpc::client::BatchRequest::new(provider.client());
     let waiters = transaction_hashes
         .iter()
@@ -220,7 +234,8 @@ pub(crate) async fn fetch_receipt_batch(
 
     let mut out = Vec::with_capacity(transaction_hashes.len());
     for (transaction_hash, waiter) in transaction_hashes.iter().copied().zip(waiters) {
-        out.push(receipt_outcome(transaction_hash, waiter.await?.as_ref(), block)?);
+        let receipt = waiter.await?;
+        out.push(decode(receipt_for_hash(transaction_hash, receipt.as_ref())?, block)?);
     }
     Ok(out)
 }
@@ -240,7 +255,7 @@ pub(crate) async fn fetch_block_receipts(
     let mut outcomes = std::collections::HashMap::with_capacity(receipts.len());
     for receipt in receipts {
         let hash = receipt.transaction_hash();
-        let outcome = receipt_outcome(hash, Some(&receipt), block)?;
+        let outcome = receipt_outcome(&receipt, block)?;
         let position = positions
             .get_mut(usize::try_from(outcome.transaction_index)?)
             .context("receipt index outside block")?;

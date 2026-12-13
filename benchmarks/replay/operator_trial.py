@@ -48,6 +48,7 @@ class Receiver:
         if type(height) is not int or not isinstance(key, str) or not key:
             return 400
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        operation = payload.get("operation", "apply")
         rows = payload.get("results")
         expected = {"from": SENDER, "to": RECIPIENT, "value": str(height)}
         valid_range = 1 <= height <= HISTORY_END or LIVE_START <= height <= LAST_HEIGHT
@@ -55,6 +56,14 @@ class Receiver:
                  and isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict)
                  and rows[0].get("tx_hash") == identity("transaction", height)
                  and rows[0].get("log_index") == 1 and rows[0].get("params") == expected)
+        if operation == "revision_changed":
+            valid = (payload.get("version") == 2 and height == HISTORY_END
+                     and payload.get("block_hash") == identity("block", height)
+                     and type(payload.get("previous_revision_id")) is int
+                     and type(payload.get("revision_id")) is int
+                     and payload["previous_revision_id"] != payload["revision_id"])
+        elif operation != "apply":
+            valid = False
         with self.lock:
             status = 204
             if not valid or (key in self.seen and self.seen[key] != digest):
@@ -65,7 +74,9 @@ class Receiver:
             if status == 204:
                 self.seen[key] = digest
             attempt = dict(time=time.time(), block=height, delivery_id=key, payload_sha256=digest,
-                           status=status, effect=status == 204 and not duplicate, duplicate=duplicate)
+                           operation=operation, status=status,
+                           effect=status == 204 and not duplicate and operation == "apply",
+                           duplicate=duplicate)
             with self.log.open("a") as out:
                 out.write(json.dumps(attempt, separators=(",", ":")) + "\n")
             return status
@@ -82,7 +93,8 @@ def check(directory):
     assert live and [item["block"] for item in live] == list(range(LIVE_START, live[-1]["block"] + 1)), "gap or duplicate live effect"
     assert all(item["status"] in (204, 422) for item in attempts), "receiver observed an unexpected payload or identity"
     accepted = {item["delivery_id"]: item["payload_sha256"] for item in effects}
-    assert rejected and all(accepted.get(item["delivery_id"]) == item["payload_sha256"] for item in rejected), "rejected payload has not been recovered unchanged"
+    acknowledged = {item["delivery_id"]: item["payload_sha256"] for item in attempts if item["status"] == 204}
+    assert rejected and all(acknowledged.get(item["delivery_id"]) == item["payload_sha256"] for item in rejected), "rejected payload has not been recovered unchanged"
     assert len(accepted) == len(effects)
     assert any(item["time"] > rejected[0]["time"] and item["time"] < history[-1]["time"] for item in live), "no live publication observed during recovery"
     return dict(historical_effects=len(history), live_effects=len(live), last_live_height=live[-1]["block"],

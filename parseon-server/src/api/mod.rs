@@ -235,6 +235,10 @@ mod tests {
         let monitor_parameters = paths["/monitors"]["get"]["parameters"].as_array().unwrap();
         assert_eq!(monitor_parameters[0]["name"], "chain_id");
 
+        assert_result_query_parameters(paths);
+    }
+
+    fn assert_result_query_parameters(paths: &serde_json::Map<String, Value>) {
         let result_parameters =
             paths["/monitors/{id}/results"]["get"]["parameters"].as_array().unwrap();
         let parameter_names = result_parameters
@@ -243,8 +247,24 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             parameter_names,
-            ["id", "limit", "cursor", "from_block", "to_block", "field", "op", "value"]
+            [
+                "id",
+                "limit",
+                "cursor",
+                "from_block",
+                "to_block",
+                "field",
+                "op",
+                "value",
+                "tx_hash",
+                "activity_filter"
+            ]
         );
+        let revision_parameters =
+            paths["/monitors/{id}/revisions/{revision}/results"]["get"]["parameters"]
+                .as_array()
+                .unwrap();
+        assert!(revision_parameters.iter().any(|parameter| parameter["name"] == "publication"));
     }
 
     #[tokio::test]

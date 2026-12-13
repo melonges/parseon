@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use prometheus_client::encoding::{EncodeLabelSet, text::encode};
+use prometheus_client::encoding::{EncodeLabelSet, text};
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
@@ -9,10 +9,18 @@ use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
 use prometheus_client::registry::Registry;
 
 use parseon_core::ports::Telemetry;
+use parseon_core::status::{RuntimeStatus, WorkerState};
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct ChainLabels {
     chain_id: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct BackfillLabels {
+    chain_id: String,
+    target: &'static str,
+    source: &'static str,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
@@ -55,6 +63,7 @@ struct RpcDurationLabels {
 }
 
 struct Inner {
+    backfill_ranges: Family<BackfillLabels, Counter>,
     rpc_http_requests: Family<ChainLabels, Counter>,
     rpc_provider_credits: Family<ChainLabels, Counter>,
     rpc_credit_reports: Family<ChainLabels, Counter>,
@@ -95,15 +104,36 @@ fn counter<
     metric
 }
 
+fn worker_gauges(
+    registry: &mut Registry,
+) -> (Family<ChainLabels, Gauge>, Family<StageLabels, Gauge>) {
+    let worker_lag = Family::default();
+    let in_flight = Family::default();
+
+    registry.register(
+        "parseon_worker_lag_blocks",
+        "Finalized blocks between the slowest active monitor and the finalized head.",
+        worker_lag.clone(),
+    );
+    registry.register(
+        "parseon_in_flight",
+        "Work currently in flight by bounded pipeline stage.",
+        in_flight.clone(),
+    );
+    (worker_lag, in_flight)
+}
+
 impl Default for Metrics {
     fn default() -> Self {
         let rpc_wait = Family::new_with_constructor(histogram as fn() -> Histogram);
         let rpc_duration = Family::new_with_constructor(histogram as fn() -> Histogram);
         let storage_commit_duration = Family::new_with_constructor(histogram as fn() -> Histogram);
-        let worker_lag = Family::default();
-        let in_flight = Family::default();
-
         let mut registry = Registry::default();
+        let backfill_ranges = counter(
+            &mut registry,
+            "parseon_backfill_ranges",
+            "Historical range reads by selected block source.",
+        );
         let rpc_http_requests = counter(
             &mut registry,
             "parseon_rpc_http_requests",
@@ -158,16 +188,7 @@ impl Default for Metrics {
             "Atomic block commit duration in seconds.",
             storage_commit_duration.clone(),
         );
-        registry.register(
-            "parseon_worker_lag_blocks",
-            "Finalized blocks between the slowest active monitor and the finalized head.",
-            worker_lag.clone(),
-        );
-        registry.register(
-            "parseon_in_flight",
-            "Work currently in flight by bounded pipeline stage.",
-            in_flight.clone(),
-        );
+        let (worker_lag, in_flight) = worker_gauges(&mut registry);
         let cache_access =
             counter(&mut registry, "parseon_block_cache_access", "Block cache accesses by result.");
 
@@ -178,6 +199,7 @@ impl Default for Metrics {
         );
         Self {
             inner: Arc::new(Inner {
+                backfill_ranges,
                 rpc_http_requests,
                 rpc_provider_credits,
                 rpc_credit_reports,
@@ -206,7 +228,57 @@ impl Metrics {
     }
 }
 
+pub(crate) fn render_health(
+    mut output: String,
+    status: &RuntimeStatus,
+    oldest_delivery: Option<i64>,
+) -> anyhow::Result<String> {
+    let mut registry = Registry::default();
+    let suspended = Family::<ChainLabels, Gauge>::default();
+    let blocked = Family::<ChainLabels, Gauge>::default();
+    for chain in status.snapshot() {
+        let labels = Metrics::chain_labels(chain.chain_id);
+        suspended
+            .get_or_create(&labels)
+            .set(i64::from(chain.worker_state == WorkerState::Suspended));
+        let lanes = if chain.enabled { chain.blocked_ranges.iter().flatten().count() } else { 0 };
+        blocked.get_or_create(&labels).set(i64::try_from(lanes)?);
+    }
+    registry.register(
+        "parseon_chain_suspended",
+        "Chain suspended on a finalized hash conflict.",
+        suspended,
+    );
+    registry.register(
+        "parseon_worker_blocked_lanes",
+        "Indexing lanes waiting on an uncommitted interval.",
+        blocked,
+    );
+    if let Some(timestamp) = oldest_delivery {
+        let pending: Gauge = Gauge::default();
+        pending.set(timestamp);
+        registry.register(
+            "parseon_webhook_oldest_pending_timestamp_seconds",
+            "Unix time of the oldest queued webhook. Zero when the queue is empty.",
+            pending,
+        );
+    }
+    if let Some(prefix) = output.strip_suffix("# EOF\n") {
+        output.truncate(prefix.len());
+    }
+    text::encode_registry(&mut output, &registry)?;
+    text::encode_eof(&mut output)?;
+    Ok(output)
+}
+
 impl Telemetry for Metrics {
+    fn record_backfill(&self, chain: u64, target: &'static str, source: &'static str) {
+        self.inner
+            .backfill_ranges
+            .get_or_create(&BackfillLabels { chain_id: chain.to_string(), target, source })
+            .inc();
+    }
+
     fn rpc_credits(&self, chain: u64, units: u64, reported_responses: u64) {
         let labels = Self::chain_labels(chain);
         self.inner.rpc_provider_credits.get_or_create(&labels).inc_by(units);
@@ -330,7 +402,7 @@ impl Telemetry for Metrics {
 
     fn render(&self) -> anyhow::Result<String> {
         let mut output = String::new();
-        encode(&mut output, &self.inner.registry)?;
+        text::encode(&mut output, &self.inner.registry)?;
         Ok(output)
     }
 }
@@ -342,6 +414,7 @@ mod tests {
     #[test]
     fn renders_bounded_labels_without_rpc_urls() {
         let metrics = Metrics::default();
+        metrics.record_backfill(8453, "transactions", "etherscan-v2+rpc");
         metrics.record_rpc(8453, "receipts", "batch", "success", Duration::from_millis(2));
         metrics.rpc_sent(8453, 5, 216);
         assert!(!metrics.render().unwrap().contains("parseon_rpc_provider_credits_total{"));
@@ -364,6 +437,9 @@ mod tests {
         metrics.adjust_in_flight(8453, "storage", 1);
 
         let output = metrics.render().unwrap();
+        assert!(output.contains(
+            r#"parseon_backfill_ranges_total{chain_id="8453",target="transactions",source="etherscan-v2+rpc"} 1"#
+        ));
         assert!(output.contains("parseon_rpc_provider_credits_total{chain_id=\"8453\"} 12"));
         assert!(output.contains("parseon_rpc_credit_reports_total{chain_id=\"8453\"} 2"));
         assert!(output.contains("parseon_rpc_operations_total"));

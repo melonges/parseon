@@ -252,6 +252,12 @@ async fn compare_rows(
                         observed[field] = Value::Null;
                     }
                 }
+                if row.get("block_timestamp").is_none() {
+                    observed
+                        .as_object_mut()
+                        .context("result must be an object")?
+                        .remove("block_timestamp");
+                }
             }
         }
         hash_rows(&mut original_digest, &old_rows)?;
@@ -328,6 +334,7 @@ impl<'a> Pages<'a> {
                 to_block: through,
                 after: None,
                 filter: None,
+                tx_hash: None,
             },
             rows: VecDeque::new(),
             exhausted: false,

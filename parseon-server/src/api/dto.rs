@@ -90,6 +90,8 @@ pub(crate) struct AddressMonitor {
     pub address: Address,
     pub start_block: Option<u64>,
     pub end_block: Option<u64>,
+    #[schema(value_type = Option<Object>)]
+    pub filter: Option<FilterExpression>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -148,6 +150,7 @@ impl From<CreateMonitor> for parseon_core::commands::CreateMonitor {
                 address,
                 start_block,
                 end_block,
+                filter,
             }) => {
                 return Self {
                     activation: None,
@@ -157,7 +160,7 @@ impl From<CreateMonitor> for parseon_core::commands::CreateMonitor {
                     signature: None,
                     start_block,
                     end_block,
-                    filter: None,
+                    filter,
                 };
             }
         };
@@ -301,6 +304,14 @@ fn signature_schema() -> utoipa::openapi::OneOfBuilder {
         .description(Some("Human-readable signature, JSON ABI fragment, or an object containing a full abi array and a canonical item such as event Transfer(address,address,uint256)."))
 }
 
+fn optional_signature_input<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    struct Signature(#[serde(deserialize_with = "signature_input")] String);
+    Option::<Signature>::deserialize(deserializer).map(|signature| signature.map(|value| value.0))
+}
+
 fn start_block_schema() -> utoipa::openapi::ObjectBuilder {
     utoipa::schema!(Option<u64>).description(Some("First block to index. Omit both block fields to start at the current finalized head and\ncontinue indexing new finalized blocks as they arrive."))
 }
@@ -426,9 +437,9 @@ impl From<MonitorView> for MonitorRow {
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FilterPreviewRequest {
-    #[serde(deserialize_with = "signature_input")]
+    #[serde(default, deserialize_with = "optional_signature_input")]
     #[schema(schema_with = signature_schema)]
-    pub signature: String,
+    pub signature: Option<String>,
     #[schema(value_type = Object)]
     pub filter: FilterExpression,
     pub sample: FilterSampleInput,
@@ -437,6 +448,15 @@ pub(crate) struct FilterPreviewRequest {
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum FilterSampleInput {
+    AddressActivity {
+        #[schema(value_type = String, pattern = "^0x[0-9a-fA-F]{40}$")]
+        address: Address,
+        block_number: u64,
+        #[schema(value_type = String, pattern = "^0x[0-9a-fA-F]{64}$")]
+        tx_hash: TxHash,
+        #[schema(value_type = Object)]
+        activity: parseon_core::activity::AddressActivity,
+    },
     Call {
         block_number: u64,
         #[schema(value_type = String, pattern = "^0x[0-9a-fA-F]{64}$")]
@@ -463,6 +483,9 @@ pub(crate) enum FilterSampleInput {
 impl From<FilterSampleInput> for FilterSample {
     fn from(sample: FilterSampleInput) -> Self {
         match sample {
+            FilterSampleInput::AddressActivity { address, block_number, tx_hash, activity } => {
+                Self::Activity { address, block_number, tx_hash, activity }
+            }
             FilterSampleInput::Call { block_number, tx_hash, from, to, params } => {
                 Self::Call { block_number, tx_hash, from, to, params: params.into_iter().collect() }
             }
@@ -570,10 +593,51 @@ pub(crate) struct ResultsQuery {
     pub cursor: Option<String>,
     pub from_block: Option<u64>,
     pub to_block: Option<u64>,
+    #[param(ignore)]
+    pub publication: Option<bool>,
     pub field: Option<String>,
     #[param(value_type = Option<String>, example = "gte")]
     pub op: Option<parseon_core::commands::ResultOperator>,
     pub value: Option<String>,
+    #[param(value_type = Option<String>)]
+    pub tx_hash: Option<TxHash>,
+    pub activity_filter: Option<String>,
+}
+
+impl ResultsQuery {
+    pub(crate) fn into_parts(
+        self,
+    ) -> Result<
+        (parseon_core::commands::PageLimit, parseon_core::commands::ResultBounds, Option<String>),
+        crate::error::AppError,
+    > {
+        let activity_filter = self
+            .activity_filter
+            .map(|json| {
+                if json.len() > 2048 {
+                    return Err(crate::error::AppError::BadRequest(
+                        "activity_filter exceeds 2048 bytes".into(),
+                    ));
+                }
+                serde_json::from_str(&json).map_err(|error| {
+                    crate::error::AppError::BadRequest(format!("invalid activity_filter: {error}"))
+                })
+            })
+            .transpose()?;
+        Ok((
+            parseon_core::commands::PageLimit::new(self.limit),
+            parseon_core::commands::ResultBounds {
+                from_block: self.from_block,
+                to_block: self.to_block,
+                field: self.field,
+                op: self.op,
+                value: self.value,
+                tx_hash: self.tx_hash,
+                activity_filter,
+            },
+            self.cursor,
+        ))
+    }
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -635,6 +699,8 @@ pub(crate) enum ResultData {
         to: Option<Address>,
         value_wei: String,
         succeeded: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        block_timestamp: Option<u64>,
         #[schema(value_type = Vec<String>)]
         roles: std::collections::BTreeSet<parseon_core::activity::Role>,
         logs: Vec<ActivityLog>,
@@ -711,6 +777,7 @@ impl From<MonitorResultView> for MonitorResult {
                     to: activity.to,
                     value_wei: activity.value_wei,
                     succeeded: activity.succeeded,
+                    block_timestamp: activity.block_timestamp,
                     roles: activity.roles,
                     logs: activity.logs.into_iter().map(Into::into).collect(),
                 },
@@ -816,7 +883,7 @@ mod tests {
         let request =
             serde_json::json!({"kind":"address_activity","chain_id":1,"address":Address::ZERO});
         assert!(serde_json::from_value::<CreateMonitor>(request.clone()).is_ok());
-        for key in ["signature", "filter", "decode_policy"] {
+        for key in ["signature", "decode_policy"] {
             let mut body = request.clone();
             body[key] = serde_json::Value::Null;
             assert!(serde_json::from_value::<CreateMonitor>(body).is_err());

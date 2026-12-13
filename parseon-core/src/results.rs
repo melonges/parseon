@@ -6,7 +6,8 @@ use sha2::Sha256;
 use crate::commands::{
     PageLimit, ResultBounds, ResultFilter, ResultOperator, ResultPosition, ResultQuery,
 };
-use crate::ports::ResultRecord;
+use crate::filter::{Filter, FilterContext, FilterDefinition};
+use crate::ports::{MonitorRecord, ResultRecord};
 use crate::services::MonitorService;
 use crate::{B256, MonitorId, Target};
 
@@ -18,7 +19,7 @@ pub enum PageError {
     Stale,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Watermark {
     pub height: Option<u64>,
     pub hash: Option<B256>,
@@ -31,9 +32,39 @@ struct Token {
     monitor: u64,
     physical: u64,
     logical_generation: Option<i64>,
+    #[serde(default)]
+    publication: bool,
     bounds: ResultBounds,
     watermark: Watermark,
     after: ResultPosition,
+}
+
+#[derive(Clone, Copy)]
+enum RevisionBound {
+    Current(Option<i64>),
+    Publication,
+}
+
+impl RevisionBound {
+    fn token_generation(self) -> Option<i64> {
+        match self {
+            Self::Current(generation) => generation,
+            Self::Publication => None,
+        }
+    }
+
+    fn is_publication(self) -> bool {
+        matches!(self, Self::Publication)
+    }
+
+    fn admits(self, snapshot: Watermark, current: Watermark) -> bool {
+        if self.is_publication() {
+            return snapshot == current;
+        }
+        snapshot.generation == current.generation
+            && snapshot.height <= current.height
+            && (snapshot.height != current.height || snapshot.hash == current.hash)
+    }
 }
 
 impl Token {
@@ -112,7 +143,62 @@ fn result_filter(
     }
 }
 
+fn compile_activity_filter(
+    bounds: &ResultBounds,
+    target: &Target,
+) -> Result<Option<Filter>, PageError> {
+    let Some(expression) = &bounds.activity_filter else { return Ok(None) };
+    if !matches!(target, Target::AddressActivity(_)) {
+        return Err(PageError::Invalid("activity_filter requires an address monitor".into()));
+    }
+    if serde_json::to_vec(expression).map_or(true, |json| json.len() > 2048) {
+        return Err(PageError::Invalid("activity_filter exceeds 2048 bytes".into()));
+    }
+    FilterDefinition::prepare(expression.clone(), target)
+        .map(|(_, filter)| Some(filter))
+        .map_err(|error| PageError::Invalid(error.to_string()))
+}
+
 impl MonitorService {
+    async fn filter_activity_results(
+        &self,
+        monitor: &MonitorRecord,
+        mut query: ResultQuery,
+        filter: &Filter,
+    ) -> anyhow::Result<Vec<ResultRecord>> {
+        let Target::AddressActivity(address) = monitor.target else {
+            anyhow::bail!("activity filter requires an address monitor");
+        };
+        let wanted = usize::from(query.limit.get()) + 1;
+        query.limit = PageLimit::new(200);
+        let mut results = Vec::with_capacity(wanted);
+        loop {
+            let rows = self.storage.query_results(monitor, query.clone()).await?;
+            let has_more = rows.len() > usize::from(query.limit.get());
+            for row in rows {
+                let ResultRecord::AddressActivity { tx_hash, block_number, activity, .. } = &row
+                else {
+                    anyhow::bail!("activity query returned a different result kind");
+                };
+                query.after = Some(row.position()?);
+                if filter.evaluate(FilterContext::Activity {
+                    address,
+                    block_number: *block_number,
+                    tx_hash: *tx_hash,
+                    activity,
+                })? {
+                    results.push(row);
+                    if results.len() == wanted {
+                        return Ok(results);
+                    }
+                }
+            }
+            if !has_more {
+                return Ok(results);
+            }
+        }
+    }
+
     pub async fn results(
         &self,
         id: MonitorId,
@@ -126,8 +212,8 @@ impl MonitorService {
         } else {
             Some(self.storage.get_monitor(id).await?.generation)
         };
-        let page =
-            self.read_revision(id, revision, limit, bounds, cursor, logical_generation).await?;
+        let bound = RevisionBound::Current(logical_generation);
+        let page = self.read_revision(id, revision, limit, bounds, cursor, bound).await?;
         if self.storage.published_revision(id).await?.unwrap_or(id) != revision
             || (logical_generation.is_some()
                 && Some(self.storage.get_monitor(id).await?.generation) != logical_generation)
@@ -144,8 +230,30 @@ impl MonitorService {
         limit: PageLimit,
         bounds: ResultBounds,
         cursor: Option<&str>,
+        publication: bool,
     ) -> anyhow::Result<ResultPage> {
-        self.read_revision(id, revision, limit, bounds, cursor, None).await
+        let bound =
+            if publication { RevisionBound::Publication } else { RevisionBound::Current(None) };
+        self.read_revision(id, revision, limit, bounds, cursor, bound).await
+    }
+
+    async fn publication_watermark(&self, monitor: &MonitorRecord) -> anyhow::Result<Watermark> {
+        let origin = monitor
+            .definition
+            .as_ref()
+            .filter(|definition| definition.published)
+            .and_then(|definition| definition.rebuild)
+            .ok_or(crate::ports::storage::RegistryError::NotFound("published revision"))?;
+        let coverage = self.storage.coverage(monitor.id, origin.through.checked_sub(1), 1).await?;
+        let span = coverage
+            .first()
+            .filter(|span| span.through_block == origin.through)
+            .ok_or(PageError::Stale)?;
+        Ok(Watermark {
+            height: Some(span.through_block),
+            hash: Some(span.block_hash),
+            generation: span.generation,
+        })
     }
 
     async fn read_revision(
@@ -155,7 +263,7 @@ impl MonitorService {
         limit: PageLimit,
         bounds: ResultBounds,
         cursor: Option<&str>,
-        logical_generation: Option<i64>,
+        bound: RevisionBound,
     ) -> anyhow::Result<ResultPage> {
         let monitor = self.storage.get_monitor(revision).await?;
         anyhow::ensure!(
@@ -169,23 +277,30 @@ impl MonitorService {
         );
 
         let key = self.storage.result_token_key().await?;
-        let mut watermark = Watermark {
-            height: monitor.cursor,
-            hash: monitor.cursor_hash,
-            generation: monitor.generation,
+        let publication = bound.is_publication();
+        let logical_generation = bound.token_generation();
+        let mut watermark = if publication {
+            self.publication_watermark(&monitor).await?
+        } else {
+            Watermark {
+                height: monitor.cursor,
+                hash: monitor.cursor_hash,
+                generation: monitor.generation,
+            }
         };
         let mut after = None;
         if let Some(cursor) = cursor {
             let token = Token::decode(cursor, &key)?;
-            if token.version != 1 || token.monitor != id.get() || token.bounds != bounds {
+            if token.version != 1
+                || token.monitor != id.get()
+                || token.bounds != bounds
+                || token.publication != publication
+            {
                 return Err(PageError::Invalid("cursor belongs to a different query".into()).into());
             }
             if token.logical_generation != logical_generation
                 || token.physical != revision.get()
-                || token.watermark.generation != watermark.generation
-                || token.watermark.height > watermark.height
-                || (token.watermark.height == watermark.height
-                    && token.watermark.hash != watermark.hash)
+                || !bound.admits(token.watermark, watermark)
             {
                 return Err(PageError::Stale.into());
             }
@@ -197,6 +312,7 @@ impl MonitorService {
             return Err(PageError::Invalid("from_block exceeds to_block".into()).into());
         }
         let filter = result_filter(&bounds, &monitor.target)?;
+        let activity_filter = compile_activity_filter(&bounds, &monitor.target)?;
         let mut page = ResultPage {
             revision_id: revision.get(),
             chain_id: monitor.chain.id,
@@ -212,10 +328,14 @@ impl MonitorService {
                 to_block: head.min(bounds.to_block.unwrap_or(head)),
                 after,
                 filter,
+                tx_hash: bounds.tx_hash,
             };
-            page.results = self.storage.query_results(&monitor, query).await?;
+            page.results = match activity_filter {
+                Some(filter) => self.filter_activity_results(&monitor, query, &filter).await?,
+                None => self.storage.query_results(&monitor, query).await?,
+            };
             let current = self.storage.get_monitor(revision).await?;
-            if current.generation != watermark.generation
+            if (!publication && current.generation != watermark.generation)
                 || current.cursor < watermark.height
                 || (current.cursor == watermark.height && current.cursor_hash != watermark.hash)
             {
@@ -230,6 +350,7 @@ impl MonitorService {
                             monitor: id.get(),
                             physical: revision.get(),
                             logical_generation,
+                            publication,
                             bounds,
                             watermark,
                             after: row.position()?,
@@ -253,6 +374,7 @@ mod tests {
             monitor: 9,
             physical: 9,
             logical_generation: Some(4),
+            publication: false,
             bounds: ResultBounds {
                 field: Some("amount".into()),
                 op: Some(ResultOperator::Gte),
