@@ -14,6 +14,7 @@ All notable changes to Parseon are documented in this file.
 
 ### Changed
 
+- Revise the [roadmap](roadmap.md) after v0.9 to prioritize independent monitor progress, address activity filters and webhook synchronization across revisions. Factory discovery and provisional indexing depend on operator demand.
 - Fall back to bounded transaction receipt batches when a source cannot serve whole-block receipts. Report replay costs and result parity against a full receipt scan for sparse and busy address workloads.
 
 ### Fixed
