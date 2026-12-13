@@ -343,7 +343,7 @@ impl MongoStorage {
             None => Self::compile_descriptor(row)?,
         };
         Ok(Monitor {
-            activation: row.definition.as_ref().map(|d| d.activation).unwrap_or_default(),
+            activation: row.definition.as_ref().map_or_else(Default::default, |d| d.activation),
             delivery: parseon_core::ports::storage::DefinitionMetadata::delivery(
                 row.definition.as_ref(),
             )?,

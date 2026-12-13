@@ -968,6 +968,7 @@ mod tests {
     use alloy::transports::mock::Asserter;
     use alloy_json_rpc::ErrorPayload;
     use alloy_rpc_types_any::AnyTransactionReceipt;
+    use parseon_core::SourceLog;
     use parseon_core::ports::{BlockRange, BlockSource, LogQuery, LogTarget, NoopTelemetry};
 
     use super::{
@@ -1173,7 +1174,7 @@ mod tests {
             asserter.push_success(&header(number, number));
             asserter.push_success(&Vec::<alloy::rpc::types::Log>::new());
         }
-        assert!(source.fetch_logs(query(10, 11)).await.unwrap().is_empty());
+        assert_eq!(source.fetch_logs(query(10, 11)).await.unwrap(), Vec::<SourceLog>::new());
         assert!(asserter.read_q().is_empty());
         asserter.push_success(&header(10, 10));
         asserter.push_success(&Vec::<alloy::rpc::types::Log>::new());
@@ -1188,7 +1189,10 @@ mod tests {
         let asserter = Asserter::new();
         asserter.push_success(&Vec::<alloy::rpc::types::Log>::new());
 
-        assert!(source(asserter.clone()).adaptive_logs(query(10, 12)).await.unwrap().is_empty());
+        assert_eq!(
+            source(asserter.clone()).adaptive_logs(query(10, 12)).await.unwrap(),
+            Vec::<SourceLog>::new()
+        );
         assert!(asserter.read_q().is_empty());
     }
 
@@ -1199,7 +1203,10 @@ mod tests {
         asserter.push_success(&Vec::<alloy::rpc::types::Log>::new());
         asserter.push_success(&Vec::<alloy::rpc::types::Log>::new());
 
-        assert!(source(asserter.clone()).adaptive_logs(query(10, 11)).await.unwrap().is_empty());
+        assert_eq!(
+            source(asserter.clone()).adaptive_logs(query(10, 11)).await.unwrap(),
+            Vec::<SourceLog>::new()
+        );
         assert!(asserter.read_q().is_empty());
     }
 
@@ -1213,7 +1220,10 @@ mod tests {
         asserter.push_success(&Vec::<alloy::rpc::types::Log>::new());
         asserter.push_success(&Vec::<alloy::rpc::types::Log>::new());
 
-        assert!(source(asserter.clone()).adaptive_logs(query(10, 11)).await.unwrap().is_empty());
+        assert_eq!(
+            source(asserter.clone()).adaptive_logs(query(10, 11)).await.unwrap(),
+            Vec::<SourceLog>::new()
+        );
         assert!(asserter.read_q().is_empty());
     }
 
@@ -1283,12 +1293,9 @@ mod tests {
             LogTarget::new(Address::repeat_byte(1), B256::ZERO),
         ];
         let source = source(asserter.clone());
-        assert!(
-            source
-                .adaptive_logs(LogQuery::new(BlockRange::single(10), targets))
-                .await
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            source.adaptive_logs(LogQuery::new(BlockRange::single(10), targets)).await.unwrap(),
+            Vec::<SourceLog>::new()
         );
         assert!(asserter.read_q().is_empty());
     }
@@ -1330,7 +1337,7 @@ mod tests {
             }
             let result = source(asserter.clone()).fetch_logs(query.clone()).await;
             if agrees {
-                assert!(result.unwrap().is_empty());
+                assert_eq!(result.unwrap(), Vec::<SourceLog>::new());
             } else {
                 let conflict =
                     result.unwrap_err().downcast::<parseon_core::CheckpointMismatch>().unwrap();

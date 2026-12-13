@@ -20,6 +20,7 @@ All notable changes to Parseon are documented in this file.
 ### Fixed
 
 - Let independently verified event monitors continue when a receipt needed by a different monitor is missing. A conflicting finalized hash still suspends the chain.
+- Restore the verification workflow on Rust 1.100 with Clippy warnings treated as errors.
 
 ## 0.9.0 - 2026-12-12
 

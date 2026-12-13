@@ -614,7 +614,7 @@ mod tests {
 
         assert!(cancel.is_cancelled(), "the old worker must stop when rotation is unsupported");
         assert_eq!(running_worker_count(&handle).await, 1);
-        assert!(context.sources.rotations().is_empty());
+        assert_eq!(context.sources.rotations(), Vec::<url::Url>::new());
         let control = handle.shared.control.lock().await;
         let runtime = control.workers.get(&1).expect("worker is running");
         assert_eq!(runtime.rpc_url, url("http://localhost:9545"));

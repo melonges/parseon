@@ -256,7 +256,7 @@ mod tests {
         let parse = |rows: &str| parse_page("fixture", Chain::new(1), range, &[], rows.as_bytes());
         let page = parse(&format!("{}\n{}", header(10, 9), header(11, 10))).unwrap();
         assert_eq!((page.first.number, page.last.number), (10, 11));
-        assert!(page.logs.is_empty());
+        assert_eq!(page.logs, Vec::<SourceLog>::new());
         for rows in [
             String::new(),
             header(11, 10),

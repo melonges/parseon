@@ -35,7 +35,7 @@ pub(super) struct RangeRetries {
 impl RangeRetries {
     pub(super) fn refresh(&mut self, monitors: &[Arc<Monitor>]) {
         self.failures.retain(|id, failure| {
-            monitors.binary_search_by_key(id, |monitor| monitor.id).ok().is_some_and(|i| {
+            monitors.binary_search_by_key(id, |monitor| monitor.id).is_ok_and(|i| {
                 let monitor = &monitors[i];
                 failure.generation == monitor.generation
                     && failure.range.start() == monitor.next_block()

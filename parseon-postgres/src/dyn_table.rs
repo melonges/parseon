@@ -348,8 +348,9 @@ fn read_params(row: &PgRow, params: &[PgParam]) -> AppResult<serde_json::Value> 
             }
             PgColumnType::Numeric => row
                 .try_get::<Option<BigDecimal>, _>(p.column.as_str())?
-                .map(|v| serde_json::Value::String(v.to_plain_string()))
-                .unwrap_or_default(),
+                .map_or(serde_json::Value::Null, |v| {
+                    serde_json::Value::String(v.to_plain_string())
+                }),
             PgColumnType::Bool => {
                 serde_json::json!(row.try_get::<Option<bool>, _>(p.column.as_str())?)
             }
@@ -358,8 +359,9 @@ fn read_params(row: &PgRow, params: &[PgParam]) -> AppResult<serde_json::Value> 
             }
             PgColumnType::Bytea => row
                 .try_get::<Option<Vec<u8>>, _>(p.column.as_str())?
-                .map(|v| serde_json::Value::String(format!("0x{}", alloy::hex::encode(v))))
-                .unwrap_or_default(),
+                .map_or(serde_json::Value::Null, |v| {
+                    serde_json::Value::String(format!("0x{}", alloy::hex::encode(v)))
+                }),
         };
         map.insert(p.name.clone(), value);
     }

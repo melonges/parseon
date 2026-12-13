@@ -230,7 +230,7 @@ impl Span<'_> {
                         BlockPlan { block_number: height, monitor_indices: members.clone() },
                         index,
                         context,
-                        Budget::new(config.prepared_bytes / 4 / config.block_concurrency.get()),
+                        Budget::new(config.prepared_bytes / 4 / config.block_concurrency),
                     )
                     .map(move |result| (height, result))
                 }),

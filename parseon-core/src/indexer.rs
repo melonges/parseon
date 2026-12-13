@@ -591,7 +591,7 @@ mod tests {
         assert_eq!(decoded[0].monitor_id.get(), 2);
         assert_eq!(decoded[0].transaction_hash, transaction_hash);
         assert_eq!(decoded[0].log_index, 3);
-        assert!(decoded[0].params.is_empty());
+        assert_eq!(decoded[0].params, Vec::<crate::model::DecodedValue>::new());
     }
 
     #[test]
