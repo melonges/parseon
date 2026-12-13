@@ -1,0 +1,547 @@
+{
+  "binary_sha256": "60571c4248b19d6dd835fb97e4ae6931426e42f7cbaf2ba81cc0412fc709222e",
+  "etherscan_price": 0.0,
+  "latency_ms": 6.0,
+  "live": {
+    "etherscan_requests": 0,
+    "first_finalized": 63,
+    "last_finalized": 69,
+    "rows": {
+      "address": 17,
+      "call": 2,
+      "event": 4
+    },
+    "tip_distance": 256
+  },
+  "profiles": [
+    {
+      "density": "sparse",
+      "etherscan_enabled": {
+        "cost": {
+          "etherscan_quota_units": 2,
+          "priced_total": 0.0,
+          "rpc_elements": 39
+        },
+        "coverage_spans": {
+          "event": 1
+        },
+        "etherscan": {
+          "actions": {
+            "eth_blockNumber": 1,
+            "getLogs": 1
+          },
+          "requests": 2,
+          "response_bytes": 19884
+        },
+        "ranges": {
+          "event/etherscan-v2+rpc": 1
+        },
+        "rpc": {
+          "methods": {
+            "eth_chainId": 1,
+            "eth_getBlockByNumber": 22,
+            "eth_getLogs": 16
+          },
+          "requests": 39,
+          "response_bytes": 53792
+        },
+        "seconds": 0.6169
+      },
+      "heights": 512,
+      "result_digest": "21a6eb47ca7112955ed03c2222aa1ced67e5d8840467269dcb0fe87328c81c3e",
+      "rows": {
+        "event": 32
+      },
+      "rpc_only": {
+        "cost": {
+          "etherscan_quota_units": 0,
+          "priced_total": 0.0,
+          "rpc_elements": 24
+        },
+        "coverage_spans": {
+          "event": 1
+        },
+        "etherscan": {
+          "actions": {},
+          "requests": 0,
+          "response_bytes": 0
+        },
+        "ranges": {
+          "event/json-rpc": 1
+        },
+        "rpc": {
+          "methods": {
+            "eth_chainId": 1,
+            "eth_getBlockByNumber": 22,
+            "eth_getLogs": 1
+          },
+          "requests": 24,
+          "response_bytes": 53192
+        },
+        "seconds": 0.1802
+      },
+      "targets": [
+        "event"
+      ]
+    },
+    {
+      "density": "sparse",
+      "etherscan_enabled": {
+        "cost": {
+          "etherscan_quota_units": 3,
+          "priced_total": 0.0,
+          "rpc_elements": 168
+        },
+        "coverage_spans": {
+          "call": 64
+        },
+        "etherscan": {
+          "actions": {
+            "eth_blockNumber": 1,
+            "txlist": 2
+          },
+          "requests": 3,
+          "response_bytes": 24374
+        },
+        "ranges": {
+          "transactions/etherscan-v2+rpc": 1
+        },
+        "rpc": {
+          "methods": {
+            "eth_chainId": 1,
+            "eth_getBlockByNumber": 135,
+            "eth_getTransactionReceipt": 32
+          },
+          "requests": 168,
+          "response_bytes": 285214
+        },
+        "seconds": 1.5432
+      },
+      "heights": 512,
+      "result_digest": "37e2e371c79c14df2a3cf61519875bb0b61a337c3b7b58ea9738e40792102b0c",
+      "rows": {
+        "call": 16
+      },
+      "rpc_only": {
+        "cost": {
+          "etherscan_quota_units": 0,
+          "priced_total": 0.0,
+          "rpc_elements": 1072
+        },
+        "coverage_spans": {
+          "call": 512
+        },
+        "etherscan": {
+          "actions": {},
+          "requests": 0,
+          "response_bytes": 0
+        },
+        "ranges": {
+          "transactions/json-rpc": 1
+        },
+        "rpc": {
+          "methods": {
+            "eth_chainId": 1,
+            "eth_getBlockByNumber": 1039,
+            "eth_getTransactionReceipt": 32
+          },
+          "requests": 1072,
+          "response_bytes": 1836186
+        },
+        "seconds": 5.1586
+      },
+      "targets": [
+        "call"
+      ]
+    },
+    {
+      "density": "sparse",
+      "etherscan_enabled": {
+        "cost": {
+          "etherscan_quota_units": 6,
+          "priced_total": 0.0,
+          "rpc_elements": 415
+        },
+        "coverage_spans": {
+          "address": 112
+        },
+        "etherscan": {
+          "actions": {
+            "eth_blockNumber": 1,
+            "token1155tx": 1,
+            "tokennfttx": 1,
+            "tokentx": 1,
+            "txlist": 2
+          },
+          "requests": 6,
+          "response_bytes": 38290
+        },
+        "ranges": {
+          "transactions/etherscan-v2+rpc": 1
+        },
+        "rpc": {
+          "methods": {
+            "eth_chainId": 1,
+            "eth_getBlockByNumber": 314,
+            "eth_getBlockReceipts": 96,
+            "eth_getLogs": 4
+          },
+          "requests": 415,
+          "response_bytes": 870573
+        },
+        "seconds": 3.2073
+      },
+      "heights": 512,
+      "result_digest": "58a5abae986ecc190596512779c6fa0734e48f57d0e24a8a809295cfa64de68a",
+      "rows": {
+        "address": 96
+      },
+      "rpc_only": {
+        "cost": {
+          "etherscan_quota_units": 0,
+          "priced_total": 0.0,
+          "rpc_elements": 1552
+        },
+        "coverage_spans": {
+          "address": 512
+        },
+        "etherscan": {
+          "actions": {},
+          "requests": 0,
+          "response_bytes": 0
+        },
+        "ranges": {
+          "transactions/json-rpc": 1
+        },
+        "rpc": {
+          "methods": {
+            "eth_chainId": 1,
+            "eth_getBlockByNumber": 1039,
+            "eth_getBlockReceipts": 512
+          },
+          "requests": 1552,
+          "response_bytes": 2475843
+        },
+        "seconds": 5.9928
+      },
+      "targets": [
+        "address"
+      ]
+    },
+    {
+      "density": "dense",
+      "etherscan_enabled": {
+        "cost": {
+          "etherscan_quota_units": 3,
+          "priced_total": 0.0,
+          "rpc_elements": 525
+        },
+        "coverage_spans": {
+          "event": 2
+        },
+        "etherscan": {
+          "actions": {
+            "eth_blockNumber": 1,
+            "getLogs": 2
+          },
+          "requests": 3,
+          "response_bytes": 633450
+        },
+        "ranges": {
+          "event/etherscan-v2+rpc": 1
+        },
+        "rpc": {
+          "methods": {
+            "eth_chainId": 1,
+            "eth_getBlockByNumber": 523,
+            "eth_getLogs": 1
+          },
+          "requests": 525,
+          "response_bytes": 1621773
+        },
+        "seconds": 4.2954
+      },
+      "heights": 512,
+      "result_digest": "cf4291d87c5c212101d3a786bc4d2f1c79d651bd3d072edae71abdd1bf94f798",
+      "rows": {
+        "event": 1024
+      },
+      "rpc_only": {
+        "cost": {
+          "etherscan_quota_units": 0,
+          "priced_total": 0.0,
+          "rpc_elements": 524
+        },
+        "coverage_spans": {
+          "event": 2
+        },
+        "etherscan": {
+          "actions": {},
+          "requests": 0,
+          "response_bytes": 0
+        },
+        "ranges": {
+          "event/json-rpc": 1
+        },
+        "rpc": {
+          "methods": {
+            "eth_chainId": 1,
+            "eth_getBlockByNumber": 522,
+            "eth_getLogs": 1
+          },
+          "requests": 524,
+          "response_bytes": 1620366
+        },
+        "seconds": 3.6685
+      },
+      "targets": [
+        "event"
+      ]
+    },
+    {
+      "density": "dense",
+      "etherscan_enabled": {
+        "cost": {
+          "etherscan_quota_units": 5,
+          "priced_total": 0.0,
+          "rpc_elements": 1661
+        },
+        "coverage_spans": {
+          "call": 512
+        },
+        "etherscan": {
+          "actions": {
+            "eth_blockNumber": 1,
+            "txlist": 4
+          },
+          "requests": 5,
+          "response_bytes": 775982
+        },
+        "ranges": {
+          "transactions/json-rpc-fallback": 1
+        },
+        "rpc": {
+          "methods": {
+            "eth_chainId": 1,
+            "eth_getBlockByNumber": 1052,
+            "eth_getBlockReceipts": 416,
+            "eth_getTransactionReceipt": 192
+          },
+          "requests": 1565,
+          "response_bytes": 8150096
+        },
+        "seconds": 12.952
+      },
+      "heights": 512,
+      "result_digest": "e8de74a23712625149aefa1a9ec878f711d78e62c3f33d5570b56432bac41070",
+      "rows": {
+        "call": 512
+      },
+      "rpc_only": {
+        "cost": {
+          "etherscan_quota_units": 0,
+          "priced_total": 0.0,
+          "rpc_elements": 1764
+        },
+        "coverage_spans": {
+          "call": 512
+        },
+        "etherscan": {
+          "actions": {},
+          "requests": 0,
+          "response_bytes": 0
+        },
+        "ranges": {
+          "transactions/json-rpc": 1
+        },
+        "rpc": {
+          "methods": {
+            "eth_chainId": 1,
+            "eth_getBlockByNumber": 1049,
+            "eth_getBlockReceipts": 310,
+            "eth_getTransactionReceipt": 404
+          },
+          "requests": 1562,
+          "response_bytes": 7365753
+        },
+        "seconds": 10.6776
+      },
+      "targets": [
+        "call"
+      ]
+    },
+    {
+      "density": "dense",
+      "etherscan_enabled": {
+        "cost": {
+          "etherscan_quota_units": 7,
+          "priced_total": 0.0,
+          "rpc_elements": 1570
+        },
+        "coverage_spans": {
+          "address": 512
+        },
+        "etherscan": {
+          "actions": {
+            "eth_blockNumber": 1,
+            "token1155tx": 1,
+            "tokennfttx": 1,
+            "tokentx": 2,
+            "txlist": 2
+          },
+          "requests": 7,
+          "response_bytes": 1217198
+        },
+        "ranges": {
+          "transactions/json-rpc-fallback": 1
+        },
+        "rpc": {
+          "methods": {
+            "eth_chainId": 1,
+            "eth_getBlockByNumber": 1053,
+            "eth_getBlockReceipts": 512,
+            "eth_getLogs": 4
+          },
+          "requests": 1570,
+          "response_bytes": 10691370
+        },
+        "seconds": 13.8562
+      },
+      "heights": 512,
+      "result_digest": "e1b5c80ce0e32b697fe626540eae7d4656828bcee031046b0dabed881bb2e200",
+      "rows": {
+        "address": 3072
+      },
+      "rpc_only": {
+        "cost": {
+          "etherscan_quota_units": 0,
+          "priced_total": 0.0,
+          "rpc_elements": 1566
+        },
+        "coverage_spans": {
+          "address": 512
+        },
+        "etherscan": {
+          "actions": {},
+          "requests": 0,
+          "response_bytes": 0
+        },
+        "ranges": {
+          "transactions/json-rpc": 1
+        },
+        "rpc": {
+          "methods": {
+            "eth_chainId": 1,
+            "eth_getBlockByNumber": 1053,
+            "eth_getBlockReceipts": 512
+          },
+          "requests": 1566,
+          "response_bytes": 8857280
+        },
+        "seconds": 12.7846
+      },
+      "targets": [
+        "address"
+      ]
+    }
+  ],
+  "recovery": {
+    "density": "restart",
+    "etherscan_enabled": {
+      "cost": {
+        "etherscan_quota_units": 45,
+        "priced_total": 0.0,
+        "rpc_elements": 757
+      },
+      "coverage_spans": {
+        "address": 220,
+        "call": 220,
+        "event": 220
+      },
+      "etherscan": {
+        "actions": {
+          "eth_blockNumber": 11,
+          "getLogs": 9,
+          "token1155tx": 2,
+          "tokennfttx": 2,
+          "tokentx": 4,
+          "txlist": 17
+        },
+        "requests": 45,
+        "response_bytes": 27769
+      },
+      "injected_faults": {
+        "ambiguous_empty": 2,
+        "bad_log_position": 2,
+        "lag": 2,
+        "missing_terminal_transaction": 2,
+        "response_limit": 2
+      },
+      "ranges": {
+        "event/etherscan-v2+rpc": 2,
+        "event/json-rpc-fallback": 3,
+        "transactions/etherscan-v2+rpc": 2,
+        "transactions/json-rpc-fallback": 3
+      },
+      "restart_cursor": 64,
+      "rpc": {
+        "methods": {
+          "eth_chainId": 2,
+          "eth_getBlockByNumber": 523,
+          "eth_getBlockReceipts": 216,
+          "eth_getLogs": 16
+        },
+        "requests": 757,
+        "response_bytes": 1241325
+      },
+      "seconds": 16.5043
+    },
+    "heights": 320,
+    "result_digest": "c81071c2f1ed226402317b53d87c7072cbcd43449785b170487816acfa427cbe",
+    "rows": {
+      "address": 60,
+      "call": 10,
+      "event": 20
+    },
+    "rpc_only": {
+      "cost": {
+        "etherscan_quota_units": 0,
+        "priced_total": 0.0,
+        "rpc_elements": 1003
+      },
+      "coverage_spans": {
+        "address": 320,
+        "call": 320,
+        "event": 320
+      },
+      "etherscan": {
+        "actions": {},
+        "requests": 0,
+        "response_bytes": 0
+      },
+      "ranges": {
+        "event/json-rpc": 5,
+        "transactions/json-rpc": 5
+      },
+      "rpc": {
+        "methods": {
+          "eth_chainId": 1,
+          "eth_getBlockByNumber": 677,
+          "eth_getBlockReceipts": 320,
+          "eth_getLogs": 5
+        },
+        "requests": 1003,
+        "response_bytes": 1600501
+      },
+      "seconds": 5.8023
+    },
+    "targets": [
+      "event",
+      "call",
+      "address"
+    ]
+  },
+  "requests_per_second": 3,
+  "rpc_price": 0.0,
+  "storage": "mongodb"
+}

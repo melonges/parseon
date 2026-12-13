@@ -1,0 +1,186 @@
+{
+  "binary_sha256": "2b085b3cb09bbfad86cc11b8e5bb57436bd873bc20b180d51cc78919427e8803",
+  "block_receipts": false,
+  "initial_heights": 128,
+  "live_heights": 12,
+  "poll_ms": 100,
+  "profiles": [
+    {
+      "addresses": 1,
+      "catchup": {
+        "requests": 310,
+        "response_bytes": 623758,
+        "rpc_elements": 422,
+        "rpc_methods": {
+          "eth_chainId": 1,
+          "eth_getBlockByNumber": 292,
+          "eth_getBlockReceipts": 1,
+          "eth_getTransactionReceipt": 128
+        },
+        "seconds": 1.7289
+      },
+      "density": "sparse",
+      "live": {
+        "lag_ms": [
+          114.844,
+          191.975,
+          161.681,
+          124.072,
+          134.521,
+          132.754,
+          127.134,
+          180.693,
+          143.939,
+          126.526,
+          136.861,
+          146.435
+        ],
+        "median_ms": 135.69099999999997,
+        "p95_ms": 191.975,
+        "requests": 100,
+        "response_bytes": 355548,
+        "rpc_elements": 184,
+        "rpc_methods": {
+          "eth_getBlockByNumber": 88,
+          "eth_getTransactionReceipt": 96
+        }
+      },
+      "result_digest": "674b16abf0c3e0db507da4372321ce8cbfe30d8bf308f4005bfc2706686a3826",
+      "results": 28,
+      "transactions": 224
+    },
+    {
+      "addresses": 8,
+      "catchup": {
+        "requests": 332,
+        "response_bytes": 661432,
+        "rpc_elements": 444,
+        "rpc_methods": {
+          "eth_chainId": 1,
+          "eth_getBlockByNumber": 314,
+          "eth_getBlockReceipts": 1,
+          "eth_getTransactionReceipt": 128
+        },
+        "seconds": 3.5833
+      },
+      "density": "sparse",
+      "live": {
+        "lag_ms": [
+          118.294,
+          185.064,
+          184.721,
+          157.289,
+          138.114,
+          175.338,
+          123.126,
+          150.879,
+          181.548,
+          137.255,
+          147.212,
+          113.32
+        ],
+        "median_ms": 149.0455,
+        "p95_ms": 185.064,
+        "requests": 104,
+        "response_bytes": 363420,
+        "rpc_elements": 188,
+        "rpc_methods": {
+          "eth_getBlockByNumber": 92,
+          "eth_getTransactionReceipt": 96
+        }
+      },
+      "result_digest": "dacb8f26fb3a87b86e32299d272ef04742f29f704709e786265c171ccdced144",
+      "results": 224,
+      "transactions": 224
+    },
+    {
+      "addresses": 1,
+      "catchup": {
+        "requests": 557,
+        "response_bytes": 6759327,
+        "rpc_elements": 3373,
+        "rpc_methods": {
+          "eth_chainId": 1,
+          "eth_getBlockByNumber": 298,
+          "eth_getBlockReceipts": 2,
+          "eth_getTransactionReceipt": 3072
+        },
+        "seconds": 2.2853
+      },
+      "density": "busy",
+      "live": {
+        "lag_ms": [
+          145.264,
+          151.103,
+          173.074,
+          193.229,
+          153.707,
+          146.66,
+          186.256,
+          168.566,
+          169.401,
+          210.119,
+          166.661,
+          230.437
+        ],
+        "median_ms": 168.9835,
+        "p95_ms": 230.437,
+        "requests": 118,
+        "response_bytes": 838130,
+        "rpc_elements": 382,
+        "rpc_methods": {
+          "eth_getBlockByNumber": 94,
+          "eth_getTransactionReceipt": 288
+        }
+      },
+      "result_digest": "2ed3c66a967f1b6af7ce934f1548bced79bb1827542f62fecb433e1f3da202f0",
+      "results": 280,
+      "transactions": 3360
+    },
+    {
+      "addresses": 8,
+      "catchup": {
+        "requests": 578,
+        "response_bytes": 6821197,
+        "rpc_elements": 3394,
+        "rpc_methods": {
+          "eth_chainId": 1,
+          "eth_getBlockByNumber": 318,
+          "eth_getBlockReceipts": 3,
+          "eth_getTransactionReceipt": 3072
+        },
+        "seconds": 3.8842
+      },
+      "density": "busy",
+      "live": {
+        "lag_ms": [
+          264.391,
+          227.693,
+          227.035,
+          234.41,
+          182.654,
+          133.952,
+          170.54,
+          161.765,
+          227.625,
+          154.557,
+          168.927,
+          144.358
+        ],
+        "median_ms": 176.59699999999998,
+        "p95_ms": 264.391,
+        "requests": 126,
+        "response_bytes": 862842,
+        "rpc_elements": 390,
+        "rpc_methods": {
+          "eth_getBlockByNumber": 102,
+          "eth_getTransactionReceipt": 288
+        }
+      },
+      "result_digest": "c2abb3e22820d8127e07953582385f857fd6e911fc3a9b766dd9bbb40954b7f8",
+      "results": 2240,
+      "transactions": 3360
+    }
+  ],
+  "storage": "mongodb"
+}

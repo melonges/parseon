@@ -82,6 +82,12 @@ python3 -B benchmarks/replay/upgrade.py --storage postgres --old-binary /path/to
 python3 -B benchmarks/replay/upgrade.py --storage mongodb --old-binary /path/to/v0.8.0-mongodb --binary /path/to/current-mongodb
 ```
 
+The [address activity upgrade drill](../benchmarks/replay/upgrade_activity.py) covers populated v0.9.0 databases on both backends. It restores a backup containing the active revision, coverage, pending deliveries and sequence state alongside the receiver's SQLite deduplication records. It verifies cursor hashes, result digests and exact redelivery before checking the receiver's final effects. Supply webhook-enabled builds of v0.9.0 and the version under test.
+
+```sh
+python3 -B benchmarks/replay/upgrade_activity.py --storage postgres --old-binary /path/to/v0.9.0-postgres-webhook --binary /path/to/current-postgres-webhook
+```
+
 ## Running a standby
 
 Start two instances of the same build with the same storage, RPC origin policy, credentials, webhook signing secret and destination. Use separate listener addresses. With the local environment already configured, run one command in each shell.

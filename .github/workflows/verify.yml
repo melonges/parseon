@@ -27,16 +27,17 @@ jobs:
       - if: matrix.webhook == false
         run: python3 -B benchmarks/replay/fencing.py --storage ${{ matrix.storage }}
       - run: cargo build --locked -q --release -p parseon-server --no-default-features --features "$FEATURES"
+      - if: matrix.webhook == false
+        run: python3 -B benchmarks/replay/etherscan.py --storage ${{ matrix.storage }} --binary target/release/parseon
       - run: python3 -B benchmarks/replay/address_activity.py --storage ${{ matrix.storage }} --binary target/release/parseon ${{ matrix.webhook && '--webhook' || '' }} > activity.json
       - uses: actions/upload-artifact@v4
         with:
           name: activity-${{ matrix.storage }}-${{ matrix.webhook }}
           path: activity.json
           retention-days: 1
-      - if: matrix.webhook == false
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: parseon-${{ matrix.storage }}
+          name: parseon-${{ matrix.storage }}${{ matrix.webhook && '-webhook' || '' }}
           path: target/release/parseon
           retention-days: 1
       - run: python3 -B benchmarks/replay/run.py --storage ${{ matrix.storage }} --heights 200 --stride 10 --poll-ms 100 ${{ matrix.webhook && '--webhook --test-redrive --restore' || '' }}
@@ -59,6 +60,7 @@ jobs:
     needs: verify
     env:
       BASELINE_COMMIT: 51ec4889644d1aaaa45ce48011ec22c989d29170
+      ACTIVITY_BASELINE_COMMIT: 4e3d988f55717b651b32761ee57e5f782c82b726
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
     steps:
@@ -84,6 +86,27 @@ jobs:
             cargo +stable build -q --locked --manifest-path baseline-src/Cargo.toml -p parseon-server --no-default-features --features "${adapter}-storage"
             install -m 755 baseline-src/target/debug/parseon "baseline-bin/$adapter"
           done
+      - name: Restore v0.9.0 baseline binaries
+        uses: actions/cache@v4
+        id: activity-baseline
+        with:
+          path: activity-baseline-bin
+          key: parseon-activity-upgrade-ubuntu-24.04-${{ runner.arch }}-${{ env.ACTIVITY_BASELINE_COMMIT }}
+      - if: steps.activity-baseline.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.ACTIVITY_BASELINE_COMMIT }}
+          path: activity-baseline-src
+          persist-credentials: false
+      - name: Build v0.9.0 webhook binaries for both storage adapters
+        if: steps.activity-baseline.outputs.cache-hit != 'true'
+        run: |
+          rustup update stable
+          mkdir -p activity-baseline-bin
+          for adapter in postgres mongodb; do
+            cargo +stable build -q --locked --manifest-path activity-baseline-src/Cargo.toml -p parseon-server --no-default-features --features "${adapter}-storage,webhook-sink"
+            install -m 755 activity-baseline-src/target/debug/parseon "activity-baseline-bin/$adapter"
+          done
       - uses: actions/download-artifact@v4
         with:
           pattern: parseon-*
@@ -106,6 +129,15 @@ jobs:
             jq -S '[.revisions | to_entries[] | {kind: .key, rows: .value.rows, original_export: .value.export_digest, comparison: .value.comparison_digest}]' "upgrade-$adapter.json" > "digest-$adapter.json"
           done
           diff -u digest-postgres.json digest-mongodb.json
+      - name: Upgrade and restore v0.9.0 activity history and the delivery queue
+        run: |
+          for adapter in postgres mongodb; do
+            binary="current-bin/parseon-$adapter-webhook/parseon"
+            chmod +x "$binary"
+            python3 -B benchmarks/replay/upgrade_activity.py --storage "$adapter" --old-binary "activity-baseline-bin/$adapter" --binary "$binary" > "upgrade-activity-$adapter.json"
+            jq -S 'del(.storage, .old_binary_sha256, .binary_sha256)' "upgrade-activity-$adapter.json" > "activity-digest-$adapter.json"
+          done
+          diff -u activity-digest-postgres.json activity-digest-mongodb.json
       - uses: actions/upload-artifact@v4
         with:
           name: upgrade-parity

@@ -9,7 +9,56 @@ cargo build --locked --release -p parseon-server --features webhook-sink
 python3 -B benchmarks/replay/address_activity.py --storage postgres --binary target/release/parseon --webhook
 ```
 
-For MongoDB, build with `--no-default-features --features mongodb-storage,webhook-sink` and pass `--storage mongodb`. The replay verifies the README result, advances past a missing receipt after restart, publishes a matching revision, and prints result and comparison digests and signed delivery identities. The verification workflow compares these outputs across backends.
+For MongoDB, build with `--no-default-features --features mongodb-storage,webhook-sink` and pass `--storage mongodb`. The replay verifies the README result and holds one receipt back while an overlapping event monitor publishes before and after a restart. The two address cursors wait until their receipt history returns. Clean rebuilds verify the recovered address and event outputs. A second fixture checks the same activity rule in previews, paginated results, a replacement revision and signed deliveries. It covers self-transfers, reverted native value and a transaction that approves one token and receives another. The verification workflow compares the canonical outputs across backends.
+
+## Measure address activity
+
+```sh
+cargo build --locked --release -p parseon-server --no-default-features --features postgres-storage
+python3 -B benchmarks/replay/address_benchmark.py --storage postgres --binary target/release/parseon
+```
+
+Replace `postgres` with `mongodb` in both commands for the other adapter. The four profiles follow one or eight addresses through the same deterministic finalized data. The sparse history has eight transactions at every eighth height. The busy history has 24 transactions per height, including activity unrelated to any monitor. The endpoint omits whole-block receipts by default to exercise bounded transaction receipt batches. Pass `--block-receipts` to enable that RPC method. An independent scan reads every full block and receipt and checks each result field, including transaction position, status, timestamp and ordered log contents. The same profile should have the same digest on both stores.
+
+Catch-up is timed from enabling a prepared chain through observing all historical cursors at its initial finalized head. The 12 live samples time each newly finalized height until its result is visible through HTTP for every address. RPC counts and JSON body bytes are measured during each phase. The measurements use loopback traffic, fresh databases, a 100 ms poll interval and synthetic finality.
+
+| Storage | History | Addresses | Catch-up requests | Catch-up response bytes | Catch-up seconds | Live p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| PostgreSQL | Sparse | 1 | 312 | 628,255 | 1.91 | 160 |
+| PostgreSQL | Sparse | 8 | 296 | 601,264 | 0.97 | 136 |
+| PostgreSQL | Busy | 1 | 546 | 6,722,352 | 1.47 | 135 |
+| PostgreSQL | Busy | 8 | 543 | 6,716,082 | 1.23 | 135 |
+| MongoDB | Sparse | 1 | 310 | 623,758 | 1.73 | 192 |
+| MongoDB | Sparse | 8 | 332 | 661,432 | 3.58 | 185 |
+| MongoDB | Busy | 1 | 557 | 6,759,327 | 2.29 | 230 |
+| MongoDB | Busy | 8 | 578 | 6,821,197 | 3.88 | 264 |
+
+Both stores matched the independent scan in every profile and produced identical result digests. The measurements cover 128 historical heights and 12 live heights per profile on a shared local host. The record for each run includes transport requests, JSON-RPC elements and all live samples. [PostgreSQL](measurements/address-benchmark-postgres.json) · [MongoDB](measurements/address-benchmark-mongodb.json)
+
+## Compare Etherscan V2 with RPC
+
+```sh
+cargo build --locked --release -p parseon-server --no-default-features --features postgres-storage
+python3 -B benchmarks/replay/etherscan.py --storage postgres --binary target/release/parseon \
+  --heights 512 --latency-ms 6 --requests-per-second 3 --rpc-price 0 --etherscan-price 0
+```
+
+Replace `postgres` with `mongodb` in both commands for the other storage adapter. The local fixture runs the same finalized history with RPC alone and with [Etherscan discovery](../../docs/adapters.md#etherscan-v2-historical-backfills). It checks every coverage boundary and compares full ordered exports and their transaction and log positions. One unrelated transaction appears at every height. A repeated ERC-20 transfer, approval, arbitrary emission, revert, ERC-721 transfer and ERC-1155 transfer occur at six heights per 32 blocks in sparse history and at every height in dense history.
+
+The table gives elapsed seconds from chain enablement to observed completion. Each pair shows **RPC only → explorer enabled**. These are single runs on a shared host with a simulated 6 ms delay per method or explorer request and a three-request-per-second explorer budget. The local endpoints charged zero. Set both price flags to your marginal costs in the same currency to estimate cost per run. Each explorer request uses one quota unit. The raw reports include JSON-RPC method counts, HTTP request counts, response bytes, source selections and cost by profile. [PostgreSQL report](measurements/etherscan-postgres.json) · [MongoDB report](measurements/etherscan-mongodb.json)
+
+| History | Target | PostgreSQL seconds | MongoDB seconds | Explorer requests per store |
+| --- | --- | ---: | ---: | ---: |
+| Sparse | Call | 4.12 → 2.18 | 5.16 → 1.54 | 3 |
+| Sparse | Address activity | 4.82 → 3.34 | 5.99 → 3.21 | 6 |
+| Sparse | Event | 0.17 → 0.61 | 0.18 → 0.62 | 2 |
+| Dense | Call | 6.21 → 7.31 | 10.68 → 12.95 | 5 |
+| Dense | Address activity | 5.68 → 7.51 | 12.78 → 13.86 | 7 |
+| Dense | Event | 3.88 → 4.63 | 3.67 → 4.30 | 3 |
+
+Sparse call and address scans saved time on both stores. The dense transaction profiles paid for discovery before reverting to a full scan. Ranged RPC logs were faster in both event profiles. Keep event discovery off unless measurements on your endpoint favor it.
+
+The mixed replay covers 320 heights in five spans with three-row explorer pages. It interrupts the second span, restarts from the committed cursor at 64, splits a limited query and exercises RPC fallback for ambiguous empties, a wrong log index, a missing transaction and explorer lag. Both stores returned identical digests for every profile, including all 90 mixed results. A separate live run advances finality from 63 to 69 with the latest block 256 heights ahead and requires zero explorer requests.
 
 ## Replay the sparse backfill
 
@@ -44,7 +93,7 @@ The local host was an AMD Ryzen 7 5700G with 8 physical cores, 16 threads, 27.3 
 
 ## Coverage and failure drills
 
-The local verification matrix ran Rustfmt, Clippy with warnings denied, the workspace tests and release builds for every storage/webhook pairing. Each pairing passed 140 service-free tests. Separate runs exercised transactions, startup recovery, failover and upgrades on real databases. [Build hashes and checks](measurements/verification-matrix.json)
+The earlier verification matrix recorded 140 service-free tests per storage and webhook pairing alongside format, lint and release builds. The post-v0.9 matrix passed 148 service-free tests per pairing. Separate runs exercised transactions, startup recovery, failover and upgrades on real databases. [Earlier build hashes and checks](measurements/verification-matrix.json)
 
 | Fixture | What it verifies |
 | --- | --- |
@@ -56,14 +105,15 @@ The local verification matrix ran Rustfmt, Clippy with warnings denied, the work
 | `abi_replay.py --binary BIN --storage ADAPTER` | Replays committed Foundry-generated encodings for ERC-1155, a tuple router call and an indexed composite. Compares typed values, exact 256-bit integers, malformed candidates and scoped topics on the HTTP API. |
 | `manifest.py --binary BIN --storage ADAPTER` | Tests authenticated planning, concurrent apply, shadow comparison, atomic publication, invalidated tokens, exact numeric filters, same-transaction ABI activation and graceful shutdown. Add `--webhook` to check shadow delivery suppression. |
 | `upgrade.py --old-binary V080 --binary BIN --storage ADAPTER` | Starts a real v0.8.0 binary, saves original call and event exports, then upgrades the populated database and checks rebuild parity and fork recovery. CI builds the pinned v0.8.0 executable for each adapter and compares both upgraded stores. |
-| `publication.py --binary BIN --storage ADAPTER --webhook` | Pauses an open-ended monitor and publishes two successive verified revisions at heights 4 and 8. Restarts the process while paused, resumes at the next height and checks frozen exports, stored row generations, stale tokens and the uninterrupted live sequence. A replacement manifest then changes the filter, keeps the preceding revision readable, and publishes 14 ordered deliveries in total after the operator accepts the comparison digest. [PostgreSQL](measurements/publication-postgres.json) · [MongoDB](measurements/publication-mongodb.json) |
+| `upgrade_activity.py --old-binary V090 --binary BIN --storage ADAPTER` | Runs the v0.9.0 webhook build, publishes an active activity revision, and upgrades with five deliveries pending. Backs up both the indexer and its SQLite receiver, restores them, deduplicates the replay of the second delivery and continues through height 8. CI compares result digests, cursor hashes and delivery sequences across both stores. [PostgreSQL](measurements/upgrade-activity-postgres.json) · [MongoDB](measurements/upgrade-activity-mongodb.json) |
+| `publication.py --binary BIN --storage ADAPTER --webhook` | Publishes verified revisions at heights 4 and 8, then switches to a changed filter at height 12. Checks 17 ordered deliveries, including all three switches. Interrupts the receiver during its pinned export, restarts it after publication reaches 14, and verifies that the final copy contains exactly blocks 5–14 while the previous revision remains readable. |
 | `mixed.py --binary BIN --storage ADAPTER --samples 25 --poll-ms 100` | Observes finalized head updates independently while the historical RPC is unavailable. Checks every live hash and measures durable publication lag, then releases the history backlog. |
 | `planner.py` | Measures the interval planner with 10,000 overlapping or disjoint monitors covering 100,000 heights each. The recorded debug process peaked below 15 MiB in both cases. |
 | `worker_memory.py --binary MONGO_BIN` | Loads 1, 100, 1,000 or 10,000 active monitors in the release server. Pauses the disposable database, observes an in-flight commit and samples process RSS for three seconds before restoring storage and verifying publication. [MongoDB worker samples](measurements/worker-memory-mongodb.jsonl) |
 | `paging.py --binary BIN --storage ADAPTER` | Seeds a million canonical rows, starts an actual worker and traverses all 5,000 pages at the original watermark while a new finalized block is published. |
 | `outage.py --binary BIN --storage ADAPTER` | Enqueues 10 batches/s for a 30-minute receiver outage. The receiver recovers at up to 50 acknowledgements/s, loses the first success response and checks stable IDs, sequence and exactly one effect per ID. |
 | `delivery_crash.py --binary BIN --storage ADAPTER` | Stops the publisher after a SQLite receiver commits the first effect, waits for the receiver to send HTTP 204, then kills and restarts the publisher. Both databases retried sequence 1 with the same payload and then acknowledged 2, 3 and 4. Each receiver retained exactly four effects. [PostgreSQL](measurements/delivery-crash-postgres.json) · [MongoDB](measurements/delivery-crash-mongodb.json) |
-| `retention.py --binary BIN --storage ADAPTER` | Sets a 1,000-byte limit per subscription and backfills 12 heights. One receiver rejects its first batch, a second subscription keeps up, and an eight-transfer single-block payload exceeds the limit. Both stores held the rejected subscription at height 2 with 942 bytes queued, delivered all 12 healthy batches, and redrove the held subscription to 12 with zero pending. The oversized block published zero rows or coverage. [PostgreSQL](measurements/retention-postgres.json) · [MongoDB](measurements/retention-mongodb.json) |
+| `retention.py --binary BIN --storage ADAPTER` | Sets a 1,000-byte limit per subscription. An overflowing subscription stalls while another completes 12 heights. Verifies that a revision switch rolls back when its notification would exceed the cap, then redrives the queue and publishes the switch in order. The oversized eight-transfer block publishes zero rows or coverage. |
 
 With 10,000 active MongoDB monitors covering 100,000 heights each, the release server's peak resident memory during the storage stall was 59.46 MiB for overlapping ranges and 58.63 MiB for disjoint ranges. One storage write was in flight. RSS stayed flat in the overlapping sample and grew by 92 KiB in the disjoint sample. These measurements include the HTTP server, both worker lanes, loaded definitions and runtime allocations. Each run seeded its active registry from an API-created monitor before enabling the chain.
 
@@ -82,7 +132,7 @@ In the first development runs, PostgreSQL caught the moving head in 570.88 s. Mo
 
 With one permanently unavailable historical range, the release builds published 25 observed live updates at p95 117.75 ms on PostgreSQL and 125.40 ms on MongoDB against a two-poll budget of 200 ms. Both completed the historical range after the source recovered. [PostgreSQL live lag](measurements/mixed-release-postgres.json) · [MongoDB live lag](measurements/mixed-release-mongodb.json)
 
-The two-process failover took 120.22 s on PostgreSQL and 120.20 s on MongoDB with the 120-second storage lease. Both runs retained all 40 event rows and 40 successful call rows. All canonical call fields, including the original transaction index, had the same digest. The composite ABI fixture also produced identical decoded values and filter rejection digests on both stores. A replay with a different rejected log position failed comparison even though the result and decoder exception digests matched. [PostgreSQL failover](measurements/failover-postgres.json) · [MongoDB failover](measurements/failover-mongodb.json) · [ABI parity](measurements/abi-postgres.json)
+The post-v0.9 two-process failover took 120.145 s on PostgreSQL and 120.209 s on MongoDB with the 120-second storage lease. Both replays covered heights 1–40 and retained all 40 event rows and 40 successful call rows. The canonical call digests matched. The composite ABI fixture also produced identical decoded values and filter rejection digests on both stores. A replay with a different rejected log position failed comparison even though the result and decoder exception digests matched. [PostgreSQL failover](measurements/failover-roadmap-postgres.json) · [MongoDB failover](measurements/failover-roadmap-mongodb.json) · [ABI parity](measurements/abi-postgres.json)
 
 The full million-row snapshots had the same digest, `dcdde69de834a8eabf9ff4e75498afaa9e775c8bfa3fd1d45dd66b547923bb6a`. Deep 200-row HTTP pages had p95 latencies of 26.94 ms on PostgreSQL and 5.14 ms on MongoDB in concurrent release-build runs. Seeding bypasses historical ingestion so the timing measures the query API. [PostgreSQL pages](measurements/paging-postgres.json) · [MongoDB pages](measurements/paging-mongodb.json)
 
